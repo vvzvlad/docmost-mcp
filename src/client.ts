@@ -5,12 +5,14 @@ import {
   filterSpace,
   filterGroup,
   filterPage,
+  filterComment,
   filterSearchResult,
 } from "./lib/filters.js";
 import { convertProseMirrorToMarkdown } from "./lib/markdown-converter.js";
 import {
   updatePageContentRealtime,
   replacePageContent,
+  markdownToProseMirror,
 } from "./lib/collaboration.js";
 import { applyTextEdits, TextEdit } from "./lib/json-edit.js";
 import { getCollabToken, performLogin } from "./lib/auth-utils.js";
@@ -406,6 +408,175 @@ export class DocmostClient {
     return this.client
       .post("/pages/delete", { pageId })
       .then((res) => res.data);
+  }
+
+  // --- Comment methods (ported from upstream PR #3 by Max Nikitin) ---
+
+  /** List all comments on a page (cursor-paginated), content as markdown. */
+  async listComments(pageId: string) {
+    await this.ensureAuthenticated();
+    let allComments: any[] = [];
+    let cursor: string | null = null;
+
+    do {
+      const payload: Record<string, any> = { pageId, limit: 100 };
+      if (cursor) payload.cursor = cursor;
+
+      const response = await this.client.post("/comments", payload);
+      const data = response.data.data || response.data;
+      const items = data.items || [];
+      allComments = allComments.concat(items);
+      cursor = data.meta?.nextCursor || null;
+    } while (cursor);
+
+    return allComments.map((comment: any) => {
+      const markdown = comment.content
+        ? convertProseMirrorToMarkdown(comment.content)
+        : "";
+      return filterComment(comment, markdown);
+    });
+  }
+
+  async getComment(commentId: string) {
+    await this.ensureAuthenticated();
+    const response = await this.client.post("/comments/info", { commentId });
+    const comment = response.data.data || response.data;
+    const markdown = comment.content
+      ? convertProseMirrorToMarkdown(comment.content)
+      : "";
+    return {
+      data: filterComment(comment, markdown),
+      success: true,
+    };
+  }
+
+  /** Create a page-level or inline comment; content is markdown. */
+  async createComment(
+    pageId: string,
+    content: string,
+    type: "page" | "inline" = "page",
+    selection?: string,
+    parentCommentId?: string,
+  ) {
+    await this.ensureAuthenticated();
+    // Convert through the full Docmost schema (consistent with page paths)
+    const jsonContent = await markdownToProseMirror(content);
+    const payload: Record<string, any> = {
+      pageId,
+      content: JSON.stringify(jsonContent),
+      type,
+    };
+    if (selection) payload.selection = selection;
+    if (parentCommentId) payload.parentCommentId = parentCommentId;
+
+    const response = await this.client.post("/comments/create", payload);
+    const comment = response.data.data || response.data;
+    const markdown = comment.content
+      ? convertProseMirrorToMarkdown(comment.content)
+      : content;
+    return {
+      data: filterComment(comment, markdown),
+      success: true,
+    };
+  }
+
+  async updateComment(commentId: string, content: string) {
+    await this.ensureAuthenticated();
+    const jsonContent = await markdownToProseMirror(content);
+    await this.client.post("/comments/update", {
+      commentId,
+      content: JSON.stringify(jsonContent),
+    });
+    return {
+      success: true,
+      commentId,
+      message: "Comment updated successfully.",
+    };
+  }
+
+  async deleteComment(commentId: string) {
+    await this.ensureAuthenticated();
+    return this.client
+      .post("/comments/delete", { commentId })
+      .then((res) => res.data);
+  }
+
+  /**
+   * Check for new comments across pages in a space (optionally scoped to a
+   * subtree): pages updated after `since` are scanned and their comments
+   * filtered by createdAt > since.
+   */
+  async checkNewComments(spaceId: string, since: string, parentPageId?: string) {
+    await this.ensureAuthenticated();
+
+    const sinceDate = new Date(since);
+
+    // 1. Get all pages in the space
+    const allPages = await this.paginateAll<any>("/pages/recent", { spaceId });
+
+    // 2. If parentPageId specified, build the set of descendant page IDs (BFS)
+    let allowedPageIds: Set<string> | null = null;
+    if (parentPageId) {
+      allowedPageIds = new Set<string>();
+      const pageMap = new Map<string, any[]>();
+      for (const page of allPages) {
+        const pid = page.parentPageId || "__root__";
+        if (!pageMap.has(pid)) pageMap.set(pid, []);
+        pageMap.get(pid)!.push(page);
+      }
+      const queue = [parentPageId];
+      allowedPageIds.add(parentPageId);
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        const children = pageMap.get(current) || [];
+        for (const child of children) {
+          allowedPageIds.add(child.id);
+          queue.push(child.id);
+        }
+      }
+    }
+
+    // 3. Keep pages in the requested scope. NOTE: do NOT pre-filter by
+    // page.updatedAt — creating a comment does not bump it (verified on a
+    // live server), so such a filter silently misses comments on pages
+    // that were not otherwise edited.
+    const pagesInScope = allPages.filter(
+      (page: any) => !allowedPageIds || allowedPageIds.has(page.id),
+    );
+
+    // 4. Fetch comments for each page, keep ones created after since
+    const results: any[] = [];
+    for (const page of pagesInScope) {
+      try {
+        const comments = await this.listComments(page.id);
+        const newComments = comments.filter(
+          (c: any) => new Date(c.createdAt) > sinceDate,
+        );
+        if (newComments.length > 0) {
+          results.push({
+            pageId: page.id,
+            pageTitle: page.title,
+            comments: newComments,
+          });
+        }
+      } catch (e: any) {
+        // Skip pages with errors (e.g. deleted between calls)
+      }
+    }
+
+    const totalNewComments = results.reduce(
+      (sum, r) => sum + r.comments.length,
+      0,
+    );
+
+    return {
+      since,
+      scope: parentPageId ? `subtree of ${parentPageId}` : `space ${spaceId}`,
+      checkedPages: pagesInScope.length,
+      pagesWithNewComments: results.length,
+      totalNewComments,
+      comments: results,
+    };
   }
 
   async deletePages(pageIds: string[]) {

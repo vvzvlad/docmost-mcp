@@ -124,6 +124,25 @@ async function main() {
     const md = await client.getPage(pageId);
     check("get_page md: table separator emitted", md.data.content.includes("| --- |"), "");
     check("get_page md: callout exported as :::", md.data.content.includes(":::info"));
+
+    // 9. comments: create / list / reply / update / check_new / delete
+    const beforeComments = new Date(Date.now() - 1000).toISOString();
+    const c1 = await client.createComment(pageId, "Первый **комментарий** с [ссылкой](https://example.com).");
+    check("create_comment: created", !!c1.data.id, c1.data.id);
+    check("create_comment: markdown round-trip", c1.data.content.includes("**комментарий**"), c1.data.content);
+    const reply = await client.createComment(pageId, "Ответ на комментарий.", "page", undefined, c1.data.id);
+    check("create_comment: reply has parent", reply.data.parentCommentId === c1.data.id);
+    const list = await client.listComments(pageId);
+    check("list_comments: both visible", list.length === 2, `count=${list.length}`);
+    await client.updateComment(c1.data.id, "Обновлённый текст комментария.");
+    const got = await client.getComment(c1.data.id);
+    check("update_comment + get_comment: content updated", got.data.content.includes("Обновлённый"), got.data.content);
+    const news = await client.checkNewComments(spaceId, beforeComments, pageId);
+    check("check_new_comments: finds new comments in subtree", news.totalNewComments >= 2, `total=${news.totalNewComments}`);
+    await client.deleteComment(reply.data.id);
+    await client.deleteComment(c1.data.id);
+    const listAfter = await client.listComments(pageId);
+    check("delete_comment: comments removed", listAfter.length === 0, `count=${listAfter.length}`);
   } finally {
     if (pageId) {
       await client.deletePage(pageId);

@@ -358,6 +358,154 @@ server.registerTool(
   },
 );
 
+// --- Comment tools (ported from upstream PR #3 by Max Nikitin) ---
+
+// Tool: list_comments
+server.registerTool(
+  "list_comments",
+  {
+    description:
+      "List all comments on a page (paginated). Content is returned as Markdown.",
+    inputSchema: {
+      pageId: z.string().describe("ID of the page"),
+    },
+  },
+  async ({ pageId }) => {
+    const comments = await docmostClient.listComments(pageId);
+    return jsonContent(comments);
+  },
+);
+
+// Tool: get_comment
+server.registerTool(
+  "get_comment",
+  {
+    description: "Get a single comment by ID with content as Markdown.",
+    inputSchema: {
+      commentId: z.string().describe("ID of the comment"),
+    },
+  },
+  async ({ commentId }) => {
+    const comment = await docmostClient.getComment(commentId);
+    return jsonContent(comment);
+  },
+);
+
+// Tool: create_comment
+server.registerTool(
+  "create_comment",
+  {
+    description:
+      "Create a new comment on a page. Content is provided as Markdown and " +
+      "automatically converted to the required format.",
+    inputSchema: {
+      pageId: z.string().describe("ID of the page to comment on"),
+      content: z.string().describe("Comment content in Markdown format"),
+      type: z
+        .enum(["page", "inline"])
+        .optional()
+        .describe(
+          "Comment type: 'page' for general page comment (default), 'inline' for text selection comment",
+        ),
+      selection: z
+        .string()
+        .optional()
+        .describe(
+          "Selected text for inline comments (max 250 chars). Required when type is 'inline'.",
+        ),
+      parentCommentId: z
+        .string()
+        .optional()
+        .describe("Parent comment ID to create a reply (max 2 nesting levels)"),
+    },
+  },
+  async ({ pageId, content, type, selection, parentCommentId }) => {
+    const result = await docmostClient.createComment(
+      pageId,
+      content,
+      type || "page",
+      selection,
+      parentCommentId,
+    );
+    return jsonContent(result);
+  },
+);
+
+// Tool: update_comment
+server.registerTool(
+  "update_comment",
+  {
+    description:
+      "Update an existing comment's content. Only the comment creator can " +
+      "update it. Content is provided as Markdown.",
+    inputSchema: {
+      commentId: z.string().describe("ID of the comment to update"),
+      content: z.string().describe("New comment content in Markdown format"),
+    },
+  },
+  async ({ commentId, content }) => {
+    const result = await docmostClient.updateComment(commentId, content);
+    return jsonContent(result);
+  },
+);
+
+// Tool: delete_comment
+server.registerTool(
+  "delete_comment",
+  {
+    description:
+      "Delete a comment. Only the comment creator or space admin can delete it.",
+    inputSchema: {
+      commentId: z.string().describe("ID of the comment to delete"),
+    },
+  },
+  async ({ commentId }) => {
+    await docmostClient.deleteComment(commentId);
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: `Successfully deleted comment ${commentId}`,
+        },
+      ],
+    };
+  },
+);
+
+// Tool: check_new_comments
+server.registerTool(
+  "check_new_comments",
+  {
+    description:
+      "Check for new comments across pages in a space since a given timestamp. " +
+      "Optionally scope to a page subtree (folder). Returns only comments " +
+      "created after the specified time.",
+    inputSchema: {
+      spaceId: z.string().describe("Space ID to check for new comments"),
+      since: z
+        .string()
+        .describe(
+          "ISO 8601 timestamp — only return comments created after this time (e.g. '2026-03-10T00:00:00Z')",
+        ),
+      parentPageId: z
+        .string()
+        .optional()
+        .describe(
+          "Optional root page ID to scope the check to a subtree (folder). " +
+            "Only pages under this parent will be checked.",
+        ),
+    },
+  },
+  async ({ spaceId, since, parentPageId }) => {
+    const result = await docmostClient.checkNewComments(
+      spaceId,
+      since,
+      parentPageId,
+    );
+    return jsonContent(result);
+  },
+);
+
 // Tool: search
 server.registerTool(
   "search",
