@@ -107,10 +107,20 @@ export class DocmostClient {
     return groups.map((group) => filterGroup(group));
   }
 
-  async listPages(spaceId?: string) {
-    const payload = spaceId ? { spaceId } : {};
-    const pages = await this.paginateAll("/pages/recent", payload);
-    return pages.map((page) => filterPage(page));
+  /**
+   * List most recent pages (bounded). Fetching the whole space can exceed
+   * MCP response/time limits on large instances, so a single bounded page
+   * of results is returned (default 50, max 100).
+   */
+  async listPages(spaceId?: string, limit: number = 50) {
+    await this.ensureAuthenticated();
+    const clampedLimit = Math.max(1, Math.min(100, limit));
+    const payload: Record<string, any> = { limit: clampedLimit, page: 1 };
+    if (spaceId) payload.spaceId = spaceId;
+    const response = await this.client.post("/pages/recent", payload);
+    const data = response.data;
+    const items = data.data?.items || data.items || [];
+    return items.map((page: any) => filterPage(page));
   }
 
   async listSidebarPages(spaceId: string, pageId: string) {
@@ -376,7 +386,9 @@ export class DocmostClient {
       spaceId,
     });
 
-    const items = response.data?.data || [];
+    // Normalize both response shapes: bare array and paginated { items: [...] }
+    const data = response.data?.data;
+    const items = Array.isArray(data) ? data : data?.items || [];
     const filteredItems = items.map((item: any) => filterSearchResult(item));
 
     return {

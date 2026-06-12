@@ -79,13 +79,20 @@ server.registerTool(
 server.registerTool(
   "list_pages",
   {
-    description: "List pages in a space ordered by updatedAt (descending).",
+    description:
+      "List most recent pages in a space ordered by updatedAt (descending). " +
+      "Returns a bounded list (default 50, max 100) — use search for lookups " +
+      "in large spaces.",
     inputSchema: {
       spaceId: z.string().optional(),
+      limit: z
+        .number()
+        .optional()
+        .describe("Max pages to return (default 50, max 100)"),
     },
   },
-  async ({ spaceId }) => {
-    const result = await docmostClient.listPages(spaceId);
+  async ({ spaceId, limit }) => {
+    const result = await docmostClient.listPages(spaceId, limit ?? 50);
     return jsonContent(result);
   },
 );
