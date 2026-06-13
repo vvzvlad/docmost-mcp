@@ -43,13 +43,79 @@ async function preprocessCallouts(markdown: string): Promise<string> {
   return pieces.join("");
 }
 
+/**
+ * Bridge marked's checkbox lists to TipTap task lists.
+ *
+ * marked renders GitHub task list items (`- [x] done`) as a plain
+ * `<ul><li><p><input type="checkbox" checked> text</p></li></ul>` WITHOUT the
+ * markup TipTap's TaskList/TaskItem extensions parse. This rewrites such lists
+ * into the shape those extensions expect:
+ *   TaskList parseHTML matches `ul[data-type="taskList"]`,
+ *   TaskItem matches `li[data-type="taskItem"]`,
+ *   the checked state is read from `data-checked === "true"`.
+ *
+ * A `<ul>` is only converted when it has at least one `<li>` and EVERY direct
+ * `<li>` contains a checkbox input. Mixed or ordinary lists are left untouched
+ * so they keep rendering as bullet lists. The marked `<p>` wrapper is kept
+ * inside the `<li>` because TaskItem content allows paragraphs.
+ */
+function bridgeTaskLists(html: string): string {
+  const dom = new JSDOM(html);
+  const document = dom.window.document;
+  // Find the checkbox that belongs to THIS <li> directly: either a direct
+  // child <input type="checkbox"> or one inside the <li>'s direct <p> child
+  // (the shape marked emits: `<li><p><input type="checkbox"> text</p></li>`).
+  // Checkboxes nested deeper (e.g. inside a child <ul>/<ol>) are excluded so a
+  // bullet <li> that merely contains a nested task sublist is not misdetected.
+  const directCheckbox = (li: Element): Element | null => {
+    for (const child of Array.from(li.children)) {
+      if (
+        child.tagName === "INPUT" &&
+        child.getAttribute("type") === "checkbox"
+      ) {
+        return child;
+      }
+      if (child.tagName === "P") {
+        const inp = child.querySelector(":scope > input[type='checkbox']");
+        if (inp) return inp;
+      }
+    }
+    return null;
+  };
+  const lists = Array.from(document.querySelectorAll("ul"));
+  for (const ul of lists) {
+    // Only consider DIRECT child <li> elements; nested lists are handled by
+    // their own iteration of the outer loop.
+    const items = Array.from(ul.children).filter(
+      (child) => child.tagName === "LI",
+    );
+    if (items.length === 0) continue;
+    const inputs = items.map((li) => directCheckbox(li));
+    // Convert only when every direct <li> carries its OWN checkbox input.
+    if (!inputs.every((input) => input != null)) continue;
+
+    ul.setAttribute("data-type", "taskList");
+    items.forEach((li, index) => {
+      const input = inputs[index];
+      li.setAttribute("data-type", "taskItem");
+      const checked =
+        input != null &&
+        (input.hasAttribute("checked") || (input as any).checked);
+      li.setAttribute("data-checked", checked ? "true" : "false");
+      input?.remove();
+    });
+  }
+  return document.body.innerHTML;
+}
+
 /** Convert markdown to a ProseMirror doc using the full Docmost schema. */
 export async function markdownToProseMirror(
   markdownContent: string,
 ): Promise<any> {
   const withCallouts = await preprocessCallouts(markdownContent);
   const html = await marked.parse(withCallouts);
-  return generateJSON(html, docmostExtensions);
+  const bridged = bridgeTaskLists(html);
+  return generateJSON(bridged, docmostExtensions);
 }
 
 /**
@@ -65,6 +131,10 @@ function buildCollabWsUrl(baseUrl: string): string {
       urlObj.pathname = urlObj.pathname.replace(/\/api\/?$/, "");
     }
     urlObj.pathname = urlObj.pathname.replace(/\/$/, "") + "/collab";
+    // Drop any query/hash from the base URL so it is not carried into the
+    // collaboration ws URL.
+    urlObj.search = "";
+    urlObj.hash = "";
     wsUrl = urlObj.toString();
   } catch (e) {
     // Fallback if URL parsing fails
@@ -108,19 +178,25 @@ export async function mutatePageContent(
   transform: (liveDoc: any) => any | null,
 ): Promise<any> {
   return withPageLock(pageId, () => {
-    console.error(`Starting realtime content mutate for page ${pageId}`);
-    console.error(
-      `Token prefix: ${collabToken ? collabToken.substring(0, 5) : "NONE"}...`,
-    );
+    if (process.env.DEBUG) {
+      console.error(`Starting realtime content mutate for page ${pageId}`);
+      // Token prefix is sensitive; only log it under DEBUG.
+      console.error(
+        `Token prefix: ${collabToken ? collabToken.substring(0, 5) : "NONE"}...`,
+      );
+    }
 
     const ydoc = new Y.Doc();
     const wsUrl = buildCollabWsUrl(baseUrl);
-    console.error(`Connecting to WebSocket: ${wsUrl}`);
+    if (process.env.DEBUG) console.error(`Connecting to WebSocket: ${wsUrl}`);
 
     return new Promise<any>((resolve, reject) => {
       let provider: HocuspocusProvider | undefined;
       let applied = false; // onSynced may fire again on reconnect — apply once.
       let settled = false;
+      // Set true on disconnect/close so a reconnect-driven unsyncedChanges->0
+      // cannot be mistaken for a successful persist of our write.
+      let connectionLost = false;
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
       let persistTimer: ReturnType<typeof setTimeout> | undefined;
       let unsyncedHandler: ((data: { number: number }) => void) | undefined;
@@ -159,7 +235,14 @@ export async function mutatePageContent(
       // contains our write.
       const waitForPersistence = () => {
         if (settled) return;
-        if (!provider || provider.unsyncedChanges === 0) {
+        // A missing provider is a failure, not a success: without it the write
+        // can never have been acknowledged. Only an actual unsyncedChanges===0
+        // on a live provider counts as persisted.
+        if (!provider) {
+          finish(new Error("collab provider gone before persistence"));
+          return;
+        }
+        if (provider.unsyncedChanges === 0) {
           finish(null, lastWrittenDoc);
           return;
         }
@@ -171,7 +254,11 @@ export async function mutatePageContent(
           );
         }, PERSIST_TIMEOUT_MS);
         unsyncedHandler = (data: { number: number }) => {
-          if (data.number === 0) {
+          // Only treat unsyncedChanges->0 as success when the connection is
+          // still up. A transient disconnect + reconnect handshake can drive
+          // the counter back to 0 without our write being re-transmitted; in
+          // that case let the disconnect/close error win instead.
+          if (data.number === 0 && !connectionLost) {
             finish(null, lastWrittenDoc);
           }
         };
@@ -187,7 +274,9 @@ export async function mutatePageContent(
         token: collabToken,
         // @ts-ignore - Required for Node.js environment
         WebSocketPolyfill: WebSocket,
-        onConnect: () => console.error("WS Connect"),
+        onConnect: () => {
+          if (process.env.DEBUG) console.error("WS Connect");
+        },
         // An unexpected disconnect/close while we are still waiting (during the
         // connect-wait before onSynced, or during the persistence wait after the
         // write) means the update will never be acknowledged — surface it now
@@ -196,7 +285,10 @@ export async function mutatePageContent(
         // cleanup()->provider.destroy() triggers (after settled=true is set) is
         // a harmless no-op and cannot cause a double-resolve.
         onDisconnect: () => {
-          console.error("WS Disconnect");
+          if (process.env.DEBUG) console.error("WS Disconnect");
+          // Mark BEFORE finish so the unsyncedChanges handler (if it races)
+          // sees the connection as lost and won't report a false success.
+          connectionLost = true;
           finish(
             new Error(
               "Collaboration connection closed before the update was persisted/synced",
@@ -204,7 +296,10 @@ export async function mutatePageContent(
           );
         },
         onClose: () => {
-          console.error("WS Close");
+          if (process.env.DEBUG) console.error("WS Close");
+          // Mark BEFORE finish so the unsyncedChanges handler (if it races)
+          // sees the connection as lost and won't report a false success.
+          connectionLost = true;
           finish(
             new Error(
               "Collaboration connection closed before the update was persisted/synced",
@@ -214,7 +309,7 @@ export async function mutatePageContent(
         onSynced: () => {
           if (applied || settled) return;
           applied = true;
-          console.error("Connected and synced!");
+          if (process.env.DEBUG) console.error("Connected and synced!");
 
           // CRITICAL: everything between reading the live doc and writing it
           // back must stay synchronous (no await). While the JS event loop is
@@ -262,7 +357,8 @@ export async function mutatePageContent(
           }
 
           lastWrittenDoc = newDoc;
-          console.error("Content written, waiting for server to persist...");
+          if (process.env.DEBUG)
+            console.error("Content written, waiting for server to persist...");
           waitForPersistence();
         },
         onAuthenticationFailed: () => {

@@ -9,7 +9,19 @@
  */
 import StarterKit from "@tiptap/starter-kit";
 import Image from "@tiptap/extension-image";
+import TaskList from "@tiptap/extension-task-list";
+import TaskItem from "@tiptap/extension-task-item";
+import Highlight from "@tiptap/extension-highlight";
+import Subscript from "@tiptap/extension-subscript";
+import Superscript from "@tiptap/extension-superscript";
 import { Node, Extension, Mark } from "@tiptap/core";
+
+/** Allowed Docmost callout types; anything else falls back to "info". */
+const CALLOUT_TYPES = ["info", "warning", "danger", "success"];
+const clampCalloutType = (value: string | null | undefined): string =>
+  value && CALLOUT_TYPES.includes(value.toLowerCase())
+    ? value.toLowerCase()
+    : "info";
 
 /** Docmost callout (info/warning/danger/success banner). */
 const Callout = Node.create({
@@ -19,8 +31,22 @@ const Callout = Node.create({
   defining: true,
   addAttributes() {
     return {
-      type: { default: "info" },
-      icon: { default: null },
+      // Read the type from data-callout-type so generateJSON(html) preserves
+      // it; without an explicit parseHTML every imported callout became "info".
+      type: {
+        default: "info",
+        parseHTML: (el: HTMLElement) =>
+          clampCalloutType(el.getAttribute("data-callout-type")),
+        renderHTML: (attrs: Record<string, any>) => ({
+          "data-callout-type": clampCalloutType(attrs.type),
+        }),
+      },
+      icon: {
+        default: null,
+        parseHTML: (el: HTMLElement) => el.getAttribute("data-icon"),
+        renderHTML: (attrs: Record<string, any>) =>
+          attrs.icon ? { "data-icon": attrs.icon } : {},
+      },
     };
   },
   parseHTML() {
@@ -62,6 +88,14 @@ const cellAttributes = () => ({
   colwidth: { default: null },
   backgroundColor: { default: null },
   backgroundColorName: { default: null },
+  // Column alignment so GFM aligned tables (|:--|:-:|--:|) round-trip.
+  align: {
+    default: null,
+    parseHTML: (el: HTMLElement) =>
+      el.getAttribute("align") || el.style.textAlign || null,
+    renderHTML: (attrs: Record<string, any>) =>
+      attrs.align ? { align: attrs.align } : {},
+  },
 });
 
 const TableCell = Node.create({
@@ -179,6 +213,11 @@ export const docmostExtensions = [
     link: { openOnClick: false },
   }),
   Image.configure({ inline: false }),
+  TaskList,
+  TaskItem.configure({ nested: true }),
+  Highlight.configure({ multicolor: true }),
+  Subscript,
+  Superscript,
   Comment,
   Callout,
   Table,

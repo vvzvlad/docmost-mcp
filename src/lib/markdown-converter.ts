@@ -91,15 +91,25 @@ export function convertProseMirrorToMarkdown(content: any): string {
         return nodeContent.map((item: any) => processTaskItem(item)).join("\n");
 
       case "taskItem":
-        const checked = node.attrs?.checked || false;
-        const checkbox = checked ? "[x]" : "[ ]";
-        return `- ${checkbox} ${nodeContent.map(processNode).join("\n")}`;
+        // Delegate to the same helper used by taskList so multi-block and
+        // nested task items render and indent consistently.
+        return processTaskItem(node);
 
       case "listItem":
         return nodeContent.map(processNode).join("\n");
 
       case "blockquote":
-        return nodeContent.map((n: any) => "> " + processNode(n)).join("\n");
+        // Prefix EVERY line of EVERY child with "> " and separate block-level
+        // children with a blank ">" line so code blocks / multi-paragraph
+        // quotes round-trip correctly.
+        return nodeContent
+          .map((n: any) =>
+            processNode(n)
+              .split("\n")
+              .map((line: string) => (line.length ? `> ${line}` : ">"))
+              .join("\n"),
+          )
+          .join("\n>\n");
 
       case "horizontalRule":
         return "---";
@@ -110,8 +120,9 @@ export function convertProseMirrorToMarkdown(content: any): string {
       case "image":
         const imgAlt = node.attrs?.alt || "";
         const imgSrc = node.attrs?.src || "";
-        const imgCaption = node.attrs?.caption || "";
-        return `![${imgAlt}](${imgSrc})${imgCaption ? `\n*${imgCaption}*` : ""}`;
+        // No "caption" attribute exists in the Docmost image schema, so we do
+        // not emit one (the previous caption branch was dead).
+        return `![${imgAlt}](${imgSrc})`;
 
       case "video":
         const videoSrc = node.attrs?.src || "";
@@ -126,8 +137,23 @@ export function convertProseMirrorToMarkdown(content: any): string {
         // parsed back into a table on re-import.
         const rows = nodeContent.map(processNode);
         if (rows.length === 0) return "";
-        const columns = (nodeContent[0]?.content || []).length || 1;
-        const separator = "| " + Array(columns).fill("---").join(" | ") + " |";
+        const headerCells = nodeContent[0]?.content || [];
+        const columns = headerCells.length || 1;
+        // Derive alignment markers (:--, :-:, --:) from each header cell.
+        const markers = Array.from({ length: columns }, (_, i) => {
+          const align = headerCells[i]?.attrs?.align;
+          switch (align) {
+            case "left":
+              return ":--";
+            case "center":
+              return ":-:";
+            case "right":
+              return "--:";
+            default:
+              return "---";
+          }
+        });
+        const separator = "| " + markers.join(" | ") + " |";
         return [rows[0], separator, ...rows.slice(1)].join("\n");
       }
 
@@ -135,8 +161,15 @@ export function convertProseMirrorToMarkdown(content: any): string {
         return "| " + nodeContent.map(processNode).join(" | ") + " |";
 
       case "tableCell":
-      case "tableHeader":
-        return nodeContent.map(processNode).join("");
+      case "tableHeader": {
+        // Escape pipes and collapse newlines so a cell containing "|" or a
+        // line break cannot corrupt the surrounding GFM row.
+        return nodeContent
+          .map(processNode)
+          .join("")
+          .replace(/\r?\n/g, " ")
+          .replace(/\|/g, "\\|");
+      }
 
       case "callout":
         const calloutType = node.attrs?.type || "info";
@@ -203,9 +236,21 @@ export function convertProseMirrorToMarkdown(content: any): string {
   const processTaskItem = (item: any): string => {
     const checked = item.attrs?.checked || false;
     const checkbox = checked ? "[x]" : "[ ]";
+    const prefix = `- ${checkbox}`;
     const itemContent = item.content || [];
-    const text = itemContent.map(processNode).join("");
-    return `- ${checkbox} ${text}`;
+    // Mirror processListItem: the first child block follows the checkbox
+    // marker; subsequent block children and nested lists are indented (2
+    // spaces) so they stay part of this task item instead of being
+    // concatenated onto the checkbox line.
+    const lines = itemContent.map(processNode);
+    // An empty task item still needs its checkbox marker; without this guard
+    // the join below produces "" and the "- [ ]"/"- [x]" row disappears.
+    if (lines.length === 0) return prefix;
+    return lines
+      .map((line: string, i: number) =>
+        i === 0 ? `${prefix} ${line}` : `  ${line}`,
+      )
+      .join("\n");
   };
 
   return processNode(content).trim();

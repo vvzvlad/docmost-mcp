@@ -21,9 +21,14 @@ export async function getCollabToken(
     return response.data.data?.token || response.data.token;
   } catch (error) {
     if (axios.isAxiosError(error)) {
-      throw new Error(
+      // Attach the HTTP status to the plain Error so callers (e.g.
+      // getCollabTokenWithReauth) can still detect a 401/403 after the
+      // original AxiosError has been wrapped away.
+      const err: any = new Error(
         `Failed to get collab token: ${error.response?.status} ${error.response?.statusText} - ${JSON.stringify(error.response?.data)}`,
       );
+      err.status = error.response?.status;
+      throw err;
     }
     throw error;
   }
@@ -45,12 +50,20 @@ export async function performLogin(
     if (!cookies) {
       throw new Error("No Set-Cookie header found in login response");
     }
-    const authCookie = cookies.find((c: string) => c.startsWith("authToken="));
+    // Match the cookie name exactly to avoid matching a future
+    // authTokenRefresh cookie (startsWith would catch it).
+    const authCookie = cookies.find((c: string) => {
+      const kv = c.split(";")[0];
+      return kv.slice(0, kv.indexOf("=")) === "authToken";
+    });
     if (!authCookie) {
       throw new Error("No authToken cookie found in login response");
     }
 
-    const token = authCookie.split(";")[0].split("=")[1];
+    // Take everything after the FIRST "=" up to the first ";".
+    // Splitting on "=" would truncate base64 values containing "=" padding.
+    const kv = authCookie.split(";")[0];
+    const token = kv.slice(kv.indexOf("=") + 1);
     return token;
   } catch (error: any) {
     console.error(

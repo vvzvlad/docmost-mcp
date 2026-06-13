@@ -92,7 +92,14 @@ export function applyTextEdits(
           done += countOccurrences(node.text, edit.find);
           node.text = node.text.split(edit.find).join(edit.replace);
         } else if (done === 0) {
-          node.text = node.text.replace(edit.find, edit.replace);
+          // Avoid String.replace: its second arg treats $&, $1, $`, $', $$ as
+          // special patterns, expanding them instead of inserting literally.
+          // Splice the first occurrence by index to keep the replacement literal.
+          const idx = node.text.indexOf(edit.find);
+          node.text =
+            node.text.slice(0, idx) +
+            edit.replace +
+            node.text.slice(idx + edit.find.length);
           done = 1;
         }
       }

@@ -87,6 +87,9 @@ server.registerTool(
       spaceId: z.string().optional(),
       limit: z
         .number()
+        .int()
+        .min(1)
+        .max(100)
         .optional()
         .describe("Max pages to return (default 50, max 100)"),
     },
@@ -141,9 +144,9 @@ server.registerTool(
     description:
       "Create a new page with content (automatically moves it to the correct hierarchy).",
     inputSchema: {
-      title: z.string().describe("Title of the page"),
-      content: z.string().describe("Markdown content"),
-      spaceId: z.string(),
+      title: z.string().min(1).describe("Title of the page"),
+      content: z.string().min(1).describe("Markdown content"),
+      spaceId: z.string().min(1),
       parentPageId: z
         .string()
         .optional()
@@ -172,8 +175,11 @@ server.registerTool(
       "blocks are supported). For small wording fixes prefer edit_page_text; " +
       "for precise structural edits use get_page_json + update_page_json.",
     inputSchema: {
-      pageId: z.string().describe("ID of the page to update"),
-      content: z.string().describe("New Markdown content"),
+      pageId: z.string().min(1).describe("ID of the page to update"),
+      content: z
+        .string()
+        .min(1)
+        .describe("New Markdown content (must be non-empty)"),
       title: z.string().optional().describe("Optional new title"),
     },
   },
@@ -194,7 +200,7 @@ server.registerTool(
       "JSON -> update_page_json. Keep existing node ids intact so heading " +
       "anchors and history stay stable.",
     inputSchema: {
-      pageId: z.string().describe("ID of the page to update"),
+      pageId: z.string().min(1).describe("ID of the page to update"),
       content: z
         .any()
         .describe('ProseMirror document: {"type":"doc","content":[...]}'),
@@ -202,8 +208,16 @@ server.registerTool(
     },
   },
   async ({ pageId, content, title }) => {
-    const doc =
-      typeof content === "string" ? JSON.parse(content) : content;
+    let doc;
+    if (typeof content === "string") {
+      try {
+        doc = JSON.parse(content);
+      } catch {
+        throw new Error("content was a string but not valid JSON");
+      }
+    } else {
+      doc = content;
+    }
     const result = await docmostClient.updatePageJson(pageId, doc, title);
     return jsonContent(result);
   },
@@ -256,8 +270,12 @@ server.registerTool(
     inputSchema: {
       pageId: z
         .string()
+        .min(1)
         .describe("ID of the page that will own the attachment (required)"),
-      filePath: z.string().describe("Absolute local path to the image file"),
+      filePath: z
+        .string()
+        .min(1)
+        .describe("Absolute local path to the image file"),
     },
   },
   async ({ pageId, filePath }) => {
@@ -278,8 +296,11 @@ server.registerTool(
       "With afterText, inserts the image right after the first block containing " +
       "that string. Preserves all other block ids.",
     inputSchema: {
-      pageId: z.string(),
-      filePath: z.string().describe("Absolute local path to the image file"),
+      pageId: z.string().min(1),
+      filePath: z
+        .string()
+        .min(1)
+        .describe("Absolute local path to the image file"),
       align: z.enum(["left", "center", "right"]).optional(),
       alt: z.string().optional(),
       replaceText: z
@@ -321,11 +342,15 @@ server.registerTool(
       "the page/space is deleted). In-place byte overwrite is avoided because some " +
       "Docmost versions corrupt the attachment (HTTP 500) on overwrite.",
     inputSchema: {
-      pageId: z.string(),
+      pageId: z.string().min(1),
       attachmentId: z
         .string()
+        .min(1)
         .describe("attachmentId of the image currently in the page to replace"),
-      filePath: z.string().describe("Absolute local path to the new image file"),
+      filePath: z
+        .string()
+        .min(1)
+        .describe("Absolute local path to the new image file"),
       align: z.enum(["left", "center", "right"]).optional(),
       alt: z.string().optional(),
     },
@@ -395,7 +420,7 @@ server.registerTool(
     description:
       "Move a page to a new parent (nesting) or root. Essential for organizing pages created via 'import_page'.",
     inputSchema: {
-      pageId: z.string(),
+      pageId: z.string().min(1),
       parentPageId: z
         .string()
         .nullable()
@@ -405,9 +430,10 @@ server.registerTool(
         ),
       position: z
         .string()
+        .min(5)
         .optional()
         .describe(
-          "Optional position string (5-12 chars). Defaults to 'a00000' (end) if omitted.",
+          "fractional-index position key; min 5 chars; omit to append at the end.",
         ),
     },
   },
@@ -415,15 +441,25 @@ server.registerTool(
     const finalParentId =
       parentPageId === "" || parentPageId === "null" ? null : parentPageId;
 
-    await docmostClient.movePage(pageId, finalParentId || null, position);
-    return {
-      content: [
-        {
-          type: "text" as const,
-          text: `Successfully moved page ${pageId} to parent ${finalParentId || "root"}`,
-        },
-      ],
-    };
+    const result = await docmostClient.movePage(
+      pageId,
+      finalParentId || null,
+      position,
+    );
+
+    // Surface API failures conservatively: the live /pages/move success shape is
+    // exactly { success: true, status: 200 }, so only treat an explicit
+    // success === false as a failure (avoid keying off a generic error field).
+    if (result && typeof result === "object" && result.success === false) {
+      throw new Error(
+        `Failed to move page ${pageId}: ${JSON.stringify(result)}`,
+      );
+    }
+
+    return jsonContent({
+      message: `Successfully moved page ${pageId} to parent ${finalParentId || "root"}`,
+      result,
+    });
   },
 );
 
@@ -626,6 +662,17 @@ server.registerTool(
 );
 
 async function run() {
+  // Global safety nets so a stray rejection/exception cannot silently kill
+  // the stdio server. Per-tool errors still flow through the SDK and are not
+  // affected by these handlers.
+  process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection:", reason);
+  });
+  process.on("uncaughtException", (error) => {
+    console.error("Uncaught exception:", error);
+    process.exit(1);
+  });
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

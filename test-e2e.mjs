@@ -219,6 +219,59 @@ async function main() {
       try { unlinkSync(pngB); } catch {}
     }
 
+    // 6c. rich formatting: callout type, task list, inline marks, table alignment,
+    // and literal $-pattern edits. Runs on its own throwaway page so it does not
+    // disturb the markdown-export assumptions of later sections.
+    {
+      const findNodes = (n, t, acc = []) => {
+        if (!n) return acc;
+        if (n.type === t) acc.push(n);
+        for (const ch of n.content || []) findNodes(ch, t, acc);
+        return acc;
+      };
+      const marksOf = (n, acc = new Set()) => {
+        if (!n) return acc;
+        for (const m of n.marks || []) acc.add(m.type);
+        for (const ch of n.content || []) marksOf(ch, acc);
+        return acc;
+      };
+      const FMD = [
+        ":::warning", "Warning callout with СЛОВО.", ":::", "",
+        "- [x] done", "- [ ] todo", "",
+        "Marks: <mark>hl</mark> <sub>lo</sub> <sup>hi</sup>.", "",
+        "| L | C | R |", "|:--|:-:|--:|", "| a | b | c |", "",
+        "Edit anchor PRICEMARK.",
+      ].join("\n");
+      const featPng = join(tmpdir(), `mcp-e2e-feat-${Date.now()}.png`);
+      writeFileSync(featPng, makePng(0, 255, 0));
+      const fp = await client.createPage("E2E features " + Date.now(), "init", spaceId);
+      const fid = fp.data.id;
+      try {
+        await client.updatePage(fid, FMD);
+        await new Promise((r) => setTimeout(r, 16000));
+        const fj = (await client.getPageJson(fid)).content;
+        check("feature: callout type 'warning' preserved (was coerced to info)", findNodes(fj, "callout").some((n) => n.attrs?.type === "warning"), JSON.stringify(findNodes(fj, "callout").map((n) => n.attrs?.type)));
+        check("feature: task list imported (taskList + 2 taskItems)", findNodes(fj, "taskList").length >= 1 && findNodes(fj, "taskItem").length === 2, `tl=${findNodes(fj, "taskList").length} ti=${findNodes(fj, "taskItem").length}`);
+        check("feature: task checked states preserved", findNodes(fj, "taskItem").some((n) => n.attrs?.checked === true) && findNodes(fj, "taskItem").some((n) => n.attrs?.checked === false));
+        const mk = [...marksOf(fj)];
+        check("feature: highlight/subscript/superscript marks imported", ["highlight", "subscript", "superscript"].every((m) => mk.includes(m)), mk.join(","));
+        check("feature: table cell alignment imported", JSON.stringify(findNodes(fj, "tableHeader").map((n) => n.attrs?.align)) === '["left","center","right"]', JSON.stringify(findNodes(fj, "tableHeader").map((n) => n.attrs?.align)));
+        const fmd = (await client.getPage(fid)).data.content;
+        check("feature: md export emits task checkboxes", fmd.includes("- [x]") && fmd.includes("- [ ]"));
+        check("feature: md export emits table alignment markers", /:--|:-:|--:/.test(fmd));
+        await client.editPageText(fid, [{ find: "PRICEMARK", replace: "$& costs $100" }]);
+        await new Promise((r) => setTimeout(r, 16000));
+        const ftext = JSON.stringify((await client.getPageJson(fid)).content);
+        check("feature: edit_page_text inserts $-pattern literally (no $& expansion)", ftext.includes("$& costs $100") && !ftext.includes("PRICEMARK costs"));
+        let badThrew = false;
+        try { await client.replaceImage(fid, "00000000-0000-0000-0000-000000000000", featPng); } catch (e) { badThrew = /no image with attachmentId/.test(e.message); }
+        check("feature: replace_image with unknown id throws (no orphan upload)", badThrew);
+      } finally {
+        try { await client.deletePage(fid); } catch {}
+        try { unlinkSync(featPng); } catch {}
+      }
+    }
+
     // 7. shares: create (idempotent), public access, list, unshare
     const share = await client.sharePage(pageId);
     check("share_page: returns public URL", share.publicUrl?.startsWith(`${APP}/share/`), share.publicUrl);

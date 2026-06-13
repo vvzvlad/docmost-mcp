@@ -37,6 +37,42 @@ export class DocmostClient {
         "Content-Type": "application/json",
       },
     });
+
+    // Re-authenticate transparently on a 401/403 once: the JWT authToken can
+    // expire while the server is long-running, after which every cached-token
+    // request would otherwise fail until a manual restart. On such a response,
+    // clear the stale token, perform a fresh login, and replay the original
+    // request exactly once (guarded by config._retry to avoid infinite loops;
+    // the login request itself is never retried).
+    this.client.interceptors.response.use(
+      (response) => response,
+      async (error) => {
+        const config = error.config;
+        const status = error.response?.status;
+        const isAuthError = status === 401 || status === 403;
+        const isLoginRequest =
+          typeof config?.url === "string" && config.url.includes("/auth/login");
+
+        if (config && isAuthError && !config._retry && !isLoginRequest) {
+          config._retry = true;
+          // Drop the stale token + Authorization header before re-login.
+          this.token = null;
+          delete this.client.defaults.headers.common["Authorization"];
+          try {
+            await this.login();
+          } catch (loginError) {
+            // Re-login failed: surface the original error to the caller.
+            return Promise.reject(error);
+          }
+          // Re-issue the original request with the freshly minted Bearer token.
+          config.headers = config.headers || {};
+          config.headers["Authorization"] = `Bearer ${this.token}`;
+          return this.client.request(config);
+        }
+
+        return Promise.reject(error);
+      },
+    );
   }
 
   /** Application base URL (API URL without the /api suffix). */
@@ -57,6 +93,36 @@ export class DocmostClient {
   }
 
   /**
+   * Fetch a collaboration token, transparently re-authenticating once on a
+   * 401/403. getCollabToken() uses bare axios internally, so it is NOT covered
+   * by this.client's response interceptor; this helper replicates that
+   * behaviour for collab-token requests: ensure a token, try once, and on an
+   * expired-token auth error perform a fresh login and retry exactly once.
+   */
+  private async getCollabTokenWithReauth(): Promise<string> {
+    await this.ensureAuthenticated();
+    try {
+      return await getCollabToken(this.apiUrl, this.token!);
+    } catch (e) {
+      // getCollabToken wraps the AxiosError in a plain Error but attaches the
+      // HTTP status as `.status`, so detect an auth failure via either the raw
+      // AxiosError shape OR the attached status.
+      const axiosStatus = axios.isAxiosError(e) ? e.response?.status : undefined;
+      const attachedStatus = (e as any)?.status;
+      const isAuthError =
+        axiosStatus === 401 ||
+        axiosStatus === 403 ||
+        attachedStatus === 401 ||
+        attachedStatus === 403;
+      if (isAuthError) {
+        await this.login();
+        return await getCollabToken(this.apiUrl, this.token!);
+      }
+      throw e;
+    }
+  }
+
+  /**
    * Generic pagination handler for Docmost API endpoints
    */
   async paginateAll<T = any>(
@@ -68,11 +134,16 @@ export class DocmostClient {
 
     const clampedLimit = Math.max(1, Math.min(100, limit));
 
+    // Hard ceiling on the number of pages to fetch: guards against a server
+    // that returns a perpetually-true hasNextPage (which would otherwise loop
+    // forever and accumulate duplicates).
+    const MAX_PAGES = 50;
+
     let page = 1;
     let allItems: T[] = [];
     let hasNextPage = true;
 
-    while (hasNextPage) {
+    while (hasNextPage && page <= MAX_PAGES) {
       const response = await this.client.post(endpoint, {
         ...basePayload,
         limit: clampedLimit,
@@ -84,6 +155,14 @@ export class DocmostClient {
       const meta = data.data?.meta || data.meta;
 
       allItems = allItems.concat(items);
+
+      // Stop if the page is empty or shorter than the requested size: a full
+      // page worth of items is the only situation where another page can exist,
+      // so this defends against a stuck hasNextPage flag in addition to it.
+      if (items.length === 0 || items.length < clampedLimit) {
+        break;
+      }
+
       hasNextPage = meta?.hasNextPage || false;
       page++;
     }
@@ -95,7 +174,7 @@ export class DocmostClient {
     await this.ensureAuthenticated();
     const response = await this.client.post("/workspace/info", {});
     return {
-      data: filterWorkspace(response.data.data),
+      data: filterWorkspace(response.data?.data ?? response.data),
       success: response.data.success,
     };
   }
@@ -140,7 +219,7 @@ export class DocmostClient {
   async getPageRaw(pageId: string) {
     await this.ensureAuthenticated();
     const response = await this.client.post("/pages/info", { pageId });
-    return response.data.data;
+    return response.data?.data ?? response.data;
   }
 
   async getPage(pageId: string) {
@@ -214,25 +293,52 @@ export class DocmostClient {
       }
     }
 
-    // 1. Create content via Import (using multipart/form-data)
-    const form = new FormData();
-    form.append("spaceId", spaceId);
-
+    // 1. Create content via Import (using multipart/form-data).
+    // Build a FRESH FormData per send attempt: a FormData body is a single-use
+    // stream consumed on the first send, so it cannot be replayed by
+    // this.client's response interceptor (replay fails with 'socket hang up').
+    // Multipart re-auth is therefore done here with bare axios and an explicit
+    // one-shot 401/403 retry that rebuilds the body.
     const fileContent = Buffer.from(content, "utf-8");
-    form.append("file", fileContent, {
-      filename: `${title || "import"}.md`,
-      contentType: "text/markdown",
-    });
-
-    const headers = {
-      ...form.getHeaders(),
-      Authorization: `Bearer ${this.token}`,
+    const buildForm = () => {
+      const form = new FormData();
+      form.append("spaceId", spaceId);
+      form.append("file", fileContent, {
+        filename: `${title || "import"}.md`,
+        contentType: "text/markdown",
+      });
+      return form;
     };
 
-    const response = await axios.post(`${this.apiUrl}/pages/import`, form, {
-      headers,
-    });
-    const newPageId = response.data.data.id;
+    const importUrl = `${this.apiUrl}/pages/import`;
+    let response;
+    try {
+      // Call buildForm() ONCE per attempt and reuse the instance for both
+      // getHeaders() and the body so the Content-Type boundary matches the body.
+      const form = buildForm();
+      response = await axios.post(importUrl, form, {
+        headers: { ...form.getHeaders(), Authorization: `Bearer ${this.token}` },
+      });
+    } catch (error) {
+      // On an expired-token auth error, re-login and retry exactly once with a
+      // freshly-rebuilt FormData (the previous one was already consumed).
+      if (
+        axios.isAxiosError(error) &&
+        (error.response?.status === 401 || error.response?.status === 403)
+      ) {
+        await this.login();
+        const form2 = buildForm();
+        response = await axios.post(importUrl, form2, {
+          headers: {
+            ...form2.getHeaders(),
+            Authorization: `Bearer ${this.token}`,
+          },
+        });
+      } else {
+        throw error;
+      }
+    }
+    const newPageId = (response.data?.data ?? response.data).id;
 
     // 2. Move to parent if needed
     if (parentPageId) {
@@ -261,13 +367,17 @@ export class DocmostClient {
 
     let collabToken = "";
     try {
-      collabToken = await getCollabToken(this.apiUrl, this.token!);
+      collabToken = await this.getCollabTokenWithReauth();
       await updatePageContentRealtime(pageId, content, collabToken, this.apiUrl);
     } catch (error: any) {
-      console.error(
-        "Failed to update page content via realtime collaboration:",
-        error,
-      );
+      // Verbose diagnostics (incl. anything that could expose a token prefix)
+      // are gated behind DEBUG; the thrown Error below stays intact.
+      if (process.env.DEBUG) {
+        console.error(
+          "Failed to update page content via realtime collaboration:",
+          error,
+        );
+      }
       const tokenPreview = collabToken
         ? collabToken.substring(0, 15) + "..."
         : "null";
@@ -288,15 +398,30 @@ export class DocmostClient {
   async updatePageJson(pageId: string, doc: any, title?: string) {
     await this.ensureAuthenticated();
 
-    if (!doc || doc.type !== "doc") {
-      throw new Error('content must be a ProseMirror document ({"type":"doc",...})');
+    // Validate the document shape before a full overwrite: a malformed doc
+    // would otherwise silently corrupt the page (full-overwrite is the
+    // documented behaviour; no optimistic-concurrency is applied here).
+    if (
+      !doc ||
+      typeof doc !== "object" ||
+      doc.type !== "doc" ||
+      !Array.isArray(doc.content) ||
+      !doc.content.every(
+        (n: any) =>
+          n && typeof n === "object" && typeof n.type === "string",
+      )
+    ) {
+      throw new Error(
+        'content must be a ProseMirror document ({"type":"doc","content":[...]}) ' +
+          "where content is an array of nodes each having a string `type`",
+      );
     }
 
     if (title) {
       await this.client.post("/pages/update", { pageId, title });
     }
 
-    const collabToken = await getCollabToken(this.apiUrl, this.token!);
+    const collabToken = await this.getCollabTokenWithReauth();
     await replacePageContent(pageId, doc, collabToken, this.apiUrl);
 
     return {
@@ -314,7 +439,7 @@ export class DocmostClient {
   async editPageText(pageId: string, edits: TextEdit[]) {
     await this.ensureAuthenticated();
 
-    const collabToken = await getCollabToken(this.apiUrl, this.token!);
+    const collabToken = await this.getCollabTokenWithReauth();
 
     // Apply the edits against the LIVE synced document, not the debounced REST
     // snapshot, so concurrent human edits/comments are preserved. applyTextEdits
@@ -347,7 +472,7 @@ export class DocmostClient {
       includeSubPages: false,
       searchIndexing,
     });
-    const share = response.data.data;
+    const share = response.data?.data ?? response.data;
     const slugId = share.page?.slugId || (await this.getPageRaw(pageId)).slugId;
     return {
       shareId: share.id,
@@ -669,33 +794,54 @@ export class DocmostClient {
 
     const mime = this.imageMimeFromPath(filePath);
 
-    // Field order matters: the server reads text fields from the multipart
-    // stream only if they precede the file part. The server always generates a
-    // fresh attachment id for the upload.
-    const form = new FormData();
-    form.append("pageId", pageId);
-    form.append("file", fileBuffer, {
-      filename: basename(filePath),
-      contentType: mime,
-    });
-
-    const headers = {
-      ...form.getHeaders(),
-      Authorization: `Bearer ${this.token}`,
+    // Build a FRESH FormData for every send attempt. A FormData body is a
+    // single-use stream that is CONSUMED on the first send, so it cannot be
+    // replayed by this.client's response interceptor (replaying a consumed
+    // stream fails with 'socket hang up'). Multipart re-auth is therefore done
+    // here with bare axios and an explicit one-shot 401/403 retry that rebuilds
+    // the body. Field order matters: text fields must precede the file part so
+    // the server reads them; the server always generates a fresh attachment id.
+    const buildForm = () => {
+      const form = new FormData();
+      form.append("pageId", pageId);
+      form.append("file", fileBuffer, {
+        filename: basename(filePath),
+        contentType: mime,
+      });
+      return form;
     };
 
+    const url = `${this.apiUrl}/files/upload`;
     let response;
     try {
-      response = await axios.post(`${this.apiUrl}/files/upload`, form, {
-        headers,
+      // Call buildForm() ONCE per attempt and reuse the instance for both
+      // getHeaders() and the body so the Content-Type boundary matches the body.
+      const form = buildForm();
+      response = await axios.post(url, form, {
+        headers: { ...form.getHeaders(), Authorization: `Bearer ${this.token}` },
       });
     } catch (error) {
-      if (axios.isAxiosError(error)) {
+      // On an expired-token auth error, re-login and retry exactly once with a
+      // freshly-rebuilt FormData (the previous one was already consumed).
+      if (
+        axios.isAxiosError(error) &&
+        (error.response?.status === 401 || error.response?.status === 403)
+      ) {
+        await this.login();
+        const form2 = buildForm();
+        response = await axios.post(url, form2, {
+          headers: {
+            ...form2.getHeaders(),
+            Authorization: `Bearer ${this.token}`,
+          },
+        });
+      } else if (axios.isAxiosError(error)) {
         throw new Error(
           `Image upload failed: ${error.response?.status} ${error.response?.statusText} - ${JSON.stringify(error.response?.data)}`,
         );
+      } else {
+        throw error;
       }
-      throw error;
     }
     // The attachment may arrive bare or wrapped in a { data } envelope.
     const att = response.data?.data ?? response.data;
@@ -738,7 +884,7 @@ export class DocmostClient {
     if (opts.align) node.attrs.align = opts.align;
     if (opts.alt) node.attrs.alt = opts.alt;
 
-    const collabToken = await getCollabToken(this.apiUrl, this.token!);
+    const collabToken = await this.getCollabTokenWithReauth();
 
     // Recursively collect the plain text of a top-level block.
     const blockText = (n: any): string => {
@@ -760,21 +906,41 @@ export class DocmostClient {
       if (!Array.isArray(doc.content)) doc.content = [];
 
       if (opts.replaceText) {
+        // Ambiguity guard (mirrors editPageText): count matching top-level
+        // blocks first, so a non-unique fragment cannot silently replace the
+        // wrong block (e.g. text that also appears inside a callout/table).
+        const matches = doc.content.filter((b: any) =>
+          blockText(b).includes(opts.replaceText!),
+        );
+        if (matches.length === 0) {
+          throw new Error(`replaceText not found: "${opts.replaceText}"`);
+        }
+        if (matches.length > 1) {
+          throw new Error(
+            `replaceText "${opts.replaceText}" matches ${matches.length} blocks; use a longer unique fragment`,
+          );
+        }
         const idx = doc.content.findIndex((b: any) =>
           blockText(b).includes(opts.replaceText!),
         );
-        if (idx === -1) {
-          throw new Error(`replaceText not found: "${opts.replaceText}"`);
-        }
         doc.content.splice(idx, 1, node);
         placement = "replaced";
       } else if (opts.afterText) {
+        // Ambiguity guard (mirrors editPageText): refuse a non-unique fragment.
+        const matches = doc.content.filter((b: any) =>
+          blockText(b).includes(opts.afterText!),
+        );
+        if (matches.length === 0) {
+          throw new Error(`afterText not found: "${opts.afterText}"`);
+        }
+        if (matches.length > 1) {
+          throw new Error(
+            `afterText "${opts.afterText}" matches ${matches.length} blocks; use a longer unique fragment`,
+          );
+        }
         const idx = doc.content.findIndex((b: any) =>
           blockText(b).includes(opts.afterText!),
         );
-        if (idx === -1) {
-          throw new Error(`afterText not found: "${opts.afterText}"`);
-        }
         doc.content.splice(idx + 1, 0, node);
         placement = "after";
       } else {
@@ -817,10 +983,47 @@ export class DocmostClient {
     filePath: string,
     opts: { align?: "left" | "center" | "right"; alt?: string } = {},
   ) {
-    // Upload the new file as a FRESH attachment (new id, new clean URL).
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    // STEP 1: read-only live check. Scan the live document for any image node
+    // matching oldAttachmentId BEFORE uploading anything. A wrong/stale id would
+    // otherwise leak an un-deletable orphan attachment (Docmost exposes no API
+    // to delete a single content attachment) and then throw.
+    let matchFound = false;
+    const scan = (nodes: any[]) => {
+      for (const node of nodes) {
+        if (!node) continue;
+        if (
+          node.type === "image" &&
+          node.attrs &&
+          node.attrs.attachmentId === oldAttachmentId
+        ) {
+          matchFound = true;
+        }
+        if (Array.isArray(node.content)) scan(node.content);
+      }
+    };
+
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      matchFound = false; // reset per-transform (collab may retry the read).
+      const doc =
+        liveDoc && liveDoc.type === "doc"
+          ? liveDoc
+          : { type: "doc", content: [] };
+      if (Array.isArray(doc.content)) scan(doc.content);
+      return null; // read-only: never write on the check pass.
+    });
+
+    if (!matchFound) {
+      throw new Error(
+        `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
+      );
+    }
+
+    // STEP 2: a match exists — upload the new file as a FRESH attachment (new id,
+    // new clean URL) and repoint every matching node in a second mutate pass.
     const up = await this.uploadImage(pageId, filePath);
 
-    const collabToken = await getCollabToken(this.apiUrl, this.token!);
     let replaced = 0;
 
     // Swap the source of one image node while preserving align/alt/title/geometry.
