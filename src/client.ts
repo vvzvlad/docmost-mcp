@@ -1,5 +1,7 @@
 import FormData from "form-data";
 import axios, { AxiosInstance } from "axios";
+import { readFileSync } from "fs";
+import { basename, extname } from "path";
 import {
   filterWorkspace,
   filterSpace,
@@ -600,5 +602,188 @@ export class DocmostClient {
         .catch((err: any) => ({ id, success: false, error: err.message })),
     );
     return Promise.all(promises);
+  }
+
+  // --- Image upload / embedding ---
+
+  /** Map a file extension to a supported image MIME type (throws otherwise). */
+  private imageMimeFromPath(filePath: string): string {
+    const ext = extname(filePath).toLowerCase();
+    const map: Record<string, string> = {
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".gif": "image/gif",
+      ".webp": "image/webp",
+      ".svg": "image/svg+xml",
+    };
+    const mime = map[ext];
+    if (!mime) {
+      throw new Error(
+        `unsupported image type ${ext || "(none)"}; supported: png, jpg, jpeg, gif, webp, svg`,
+      );
+    }
+    return mime;
+  }
+
+  /** Build a Docmost ProseMirror image node from an uploaded attachment. */
+  private buildImageNode(
+    att: { id: string; fileName: string; fileSize: number },
+    align?: "left" | "center" | "right",
+    alt?: string,
+  ): any {
+    const node: any = {
+      type: "image",
+      attrs: {
+        src: `/api/files/${att.id}/${att.fileName}`,
+        attachmentId: att.id,
+        size: att.fileSize,
+        align: align || "center",
+        width: null,
+      },
+    };
+    if (alt) node.attrs.alt = alt;
+    return node;
+  }
+
+  /**
+   * Upload a local image file as an attachment of a page and return the
+   * attachment metadata plus a ready-to-insert ProseMirror image node.
+   */
+  async uploadImage(pageId: string, filePath: string, attachmentId?: string) {
+    await this.ensureAuthenticated();
+
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = readFileSync(filePath);
+    } catch (e: any) {
+      throw new Error(`Cannot read image file at "${filePath}": ${e.message}`);
+    }
+
+    const mime = this.imageMimeFromPath(filePath);
+
+    // Field order matters: the server reads text fields from the multipart
+    // stream only if they precede the file part. attachmentId is sent ONLY to
+    // overwrite an existing attachment; when omitted the server generates the id.
+    const form = new FormData();
+    form.append("pageId", pageId);
+    if (attachmentId) form.append("attachmentId", attachmentId);
+    form.append("file", fileBuffer, {
+      filename: basename(filePath),
+      contentType: mime,
+    });
+
+    const headers = {
+      ...form.getHeaders(),
+      Authorization: `Bearer ${this.token}`,
+    };
+
+    let response;
+    try {
+      response = await axios.post(`${this.apiUrl}/files/upload`, form, {
+        headers,
+      });
+    } catch (error) {
+      if (axios.isAxiosError(error)) {
+        throw new Error(
+          `Image upload failed: ${error.response?.status} ${error.response?.statusText} - ${JSON.stringify(error.response?.data)}`,
+        );
+      }
+      throw error;
+    }
+    // The attachment may arrive bare or wrapped in a { data } envelope.
+    const att = response.data?.data ?? response.data;
+    if (!att?.id || !att?.fileName) {
+      throw new Error(
+        "Unexpected /files/upload response: " + JSON.stringify(response.data),
+      );
+    }
+
+    return {
+      attachmentId: att.id,
+      fileName: att.fileName,
+      fileSize: att.fileSize,
+      src: `/api/files/${att.id}/${att.fileName}`,
+      imageNode: this.buildImageNode(att),
+    };
+  }
+
+  /**
+   * Upload a local image and insert it into a page in one step.
+   * By default the image is appended at the end. With replaceText, the first
+   * top-level block whose text contains the string is replaced; with afterText,
+   * the image is inserted right after the first matching block. All other
+   * block ids are preserved (only one top-level block is added or swapped).
+   */
+  async insertImage(
+    pageId: string,
+    filePath: string,
+    opts: {
+      align?: "left" | "center" | "right";
+      alt?: string;
+      replaceText?: string;
+      afterText?: string;
+    } = {},
+  ) {
+    const up = await this.uploadImage(pageId, filePath);
+    const node = this.buildImageNode(
+      {
+        id: up.attachmentId,
+        fileName: up.fileName,
+        fileSize: up.fileSize,
+      },
+      opts.align,
+      opts.alt,
+    );
+
+    const data = await this.getPageRaw(pageId);
+    const doc =
+      data.content && data.content.type === "doc"
+        ? data.content
+        : { type: "doc", content: [] };
+    if (!Array.isArray(doc.content)) doc.content = [];
+
+    // Recursively collect the plain text of a top-level block.
+    const blockText = (n: any): string => {
+      let out = "";
+      if (n.type === "text") out += n.text || "";
+      for (const child of n.content || []) out += blockText(child);
+      return out;
+    };
+
+    let placement: "replaced" | "after" | "appended";
+    if (opts.replaceText) {
+      const idx = doc.content.findIndex((b: any) =>
+        blockText(b).includes(opts.replaceText!),
+      );
+      if (idx === -1) {
+        throw new Error(`replaceText not found: "${opts.replaceText}"`);
+      }
+      doc.content.splice(idx, 1, node);
+      placement = "replaced";
+    } else if (opts.afterText) {
+      const idx = doc.content.findIndex((b: any) =>
+        blockText(b).includes(opts.afterText!),
+      );
+      if (idx === -1) {
+        throw new Error(`afterText not found: "${opts.afterText}"`);
+      }
+      doc.content.splice(idx + 1, 0, node);
+      placement = "after";
+    } else {
+      doc.content.push(node);
+      placement = "appended";
+    }
+
+    const collabToken = await getCollabToken(this.apiUrl, this.token!);
+    await replacePageContent(pageId, doc, collabToken, this.apiUrl);
+
+    return {
+      success: true,
+      pageId,
+      attachmentId: up.attachmentId,
+      src: up.src,
+      placement,
+    };
   }
 }

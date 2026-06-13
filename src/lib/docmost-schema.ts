@@ -111,6 +111,7 @@ const DocmostAttributes = Extension.create({
         types: ["image"],
         attributes: {
           align: { default: null },
+          attachmentId: { default: null },
           aspectRatio: { default: null },
           height: { default: null },
           placeholder: { default: null },

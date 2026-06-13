@@ -243,6 +243,77 @@ server.registerTool(
   },
 );
 
+// Tool: upload_image
+server.registerTool(
+  "upload_image",
+  {
+    description:
+      "Upload a local image file to Docmost as a page attachment and return " +
+      "the attachment metadata plus a ready-to-insert ProseMirror image node. " +
+      "Use insert_image to upload AND place it into the page in one step; use " +
+      "this when you want to embed the node yourself via update_page_json.",
+    inputSchema: {
+      pageId: z
+        .string()
+        .describe("ID of the page that will own the attachment (required)"),
+      filePath: z.string().describe("Absolute local path to the image file"),
+      attachmentId: z
+        .string()
+        .optional()
+        .describe("optional: overwrite an existing attachment by this id"),
+    },
+  },
+  async ({ pageId, filePath, attachmentId }) => {
+    const result = await docmostClient.uploadImage(
+      pageId,
+      filePath,
+      attachmentId,
+    );
+    return jsonContent(result);
+  },
+);
+
+// Tool: insert_image
+server.registerTool(
+  "insert_image",
+  {
+    description:
+      "Upload a local image and insert it into a page in one step. By default " +
+      "appends the image at the end of the page. With replaceText, replaces the " +
+      "first top-level block whose text contains that string (handy for " +
+      'swapping a text placeholder like "[image: foo.png]" for the real image). ' +
+      "With afterText, inserts the image right after the first block containing " +
+      "that string. Preserves all other block ids.",
+    inputSchema: {
+      pageId: z.string(),
+      filePath: z.string().describe("Absolute local path to the image file"),
+      align: z.enum(["left", "center", "right"]).optional(),
+      alt: z.string().optional(),
+      replaceText: z
+        .string()
+        .optional()
+        .describe(
+          "Replace the first top-level block whose text contains this string with the image",
+        ),
+      afterText: z
+        .string()
+        .optional()
+        .describe(
+          "Insert the image right after the first top-level block whose text contains this string",
+        ),
+    },
+  },
+  async ({ pageId, filePath, align, alt, replaceText, afterText }) => {
+    const result = await docmostClient.insertImage(pageId, filePath, {
+      align,
+      alt,
+      replaceText,
+      afterText,
+    });
+    return jsonContent(result);
+  },
+);
+
 // Tool: share_page
 server.registerTool(
   "share_page",
