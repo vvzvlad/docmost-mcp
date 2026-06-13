@@ -4,4 +4,3 @@ build/
 *.log
 .DS_Store
 mcp_config.json
-restructure_notes.mjs
