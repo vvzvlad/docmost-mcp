@@ -6,6 +6,7 @@ import { marked } from "marked";
 import { generateJSON } from "@tiptap/html";
 import { JSDOM } from "jsdom";
 import { docmostExtensions } from "./docmost-schema.js";
+import { withPageLock } from "./page-lock.js";
 
 // Setup DOM environment for Tiptap HTML parsing in Node.js
 const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>");
@@ -52,25 +53,11 @@ export async function markdownToProseMirror(
 }
 
 /**
- * Replace the live content of a page over the collaboration websocket.
- * Accepts a ready ProseMirror JSON document; the caller controls whether
- * it was produced from markdown (ids regenerate) or edited in place
- * (existing block ids preserved).
+ * Build the collaboration WebSocket URL from an API base URL:
+ * switch http(s)->ws(s), strip a trailing /api, mount on /collab.
+ * Shared by the live read and the mutate path so both target the same socket.
  */
-export async function replacePageContent(
-  pageId: string,
-  prosemirrorDoc: any,
-  collabToken: string,
-  baseUrl: string,
-): Promise<void> {
-  console.error(`Starting realtime content replace for page ${pageId}`);
-  console.error(
-    `Token prefix: ${collabToken ? collabToken.substring(0, 5) : "NONE"}...`,
-  );
-
-  const ydoc = new Y.Doc();
-
-  // Construct WebSocket URL: strip /api suffix, websocket is mounted on /collab
+function buildCollabWsUrl(baseUrl: string): string {
   let wsUrl = baseUrl.replace(/^http/, "ws");
   try {
     const urlObj = new URL(wsUrl);
@@ -85,74 +72,236 @@ export async function replacePageContent(
       wsUrl = wsUrl.replace(/\/$/, "") + "/collab";
     }
   }
+  return wsUrl;
+}
 
-  console.error(`Connecting to WebSocket: ${wsUrl}`);
+/** Time we wait for the initial handshake/sync before giving up. */
+const CONNECT_TIMEOUT_MS = 25000;
+/** Time we wait for the server to acknowledge our write before giving up. */
+const PERSIST_TIMEOUT_MS = 20000;
 
-  return new Promise((resolve, reject) => {
-    // Safety timeout
-    const timer = setTimeout(() => {
-      if (provider) provider.destroy();
-      reject(new Error("Connection timeout to collaboration server"));
-    }, 25000);
+/**
+ * Safely mutate the live content of a page over the collaboration websocket.
+ *
+ * This is the single safe write path for every MCP content mutation. It:
+ *   1. serializes per-page writes through withPageLock (no two MCP writes on
+ *      the same page overlap);
+ *   2. connects to Hocuspocus and waits for the initial sync so the local ydoc
+ *      mirrors the authoritative server doc — INCLUDING edits/comments/images
+ *      that are not yet in the debounced REST snapshot;
+ *   3. inside onSynced, SYNCHRONOUSLY reads the live doc, runs `transform`, and
+ *      writes the result back — with no `await` between read and write so no
+ *      remote update can interleave and clobber concurrent human edits;
+ *   4. waits for the server to acknowledge the write (unsyncedChanges -> 0)
+ *      before resolving, so the next operation observes our change.
+ *
+ * `transform` receives the live ProseMirror doc and returns the NEW full
+ * ProseMirror doc to write, or `null` to abort with no write (a no-op). If
+ * `transform` throws, the error is propagated to the caller (not swallowed).
+ *
+ * Returns the doc that was written, or the live doc when the transform aborted.
+ */
+export async function mutatePageContent(
+  pageId: string,
+  collabToken: string,
+  baseUrl: string,
+  transform: (liveDoc: any) => any | null,
+): Promise<any> {
+  return withPageLock(pageId, () => {
+    console.error(`Starting realtime content mutate for page ${pageId}`);
+    console.error(
+      `Token prefix: ${collabToken ? collabToken.substring(0, 5) : "NONE"}...`,
+    );
 
-    const provider = new HocuspocusProvider({
-      url: wsUrl,
-      name: `page.${pageId}`,
-      document: ydoc,
-      token: collabToken,
-      // @ts-ignore - Required for Node.js environment
-      WebSocketPolyfill: WebSocket,
-      onConnect: () => console.error("WS Connect"),
-      onDisconnect: () => console.error("WS Disconnect"),
-      onClose: () => console.error("WS Close"),
-      onSynced: () => {
-        console.error("Connected and synced!");
-        try {
-          // Prepare the new content in a separate doc
-          const tempDoc = TiptapTransformer.toYdoc(
-            prosemirrorDoc,
-            "default",
-            docmostExtensions,
-          );
+    const ydoc = new Y.Doc();
+    const wsUrl = buildCollabWsUrl(baseUrl);
+    console.error(`Connecting to WebSocket: ${wsUrl}`);
 
-          // Apply update
-          ydoc.transact(() => {
-            const fragment = ydoc.getXmlFragment("default");
-            // 1. Clear existing content
-            if (fragment.length > 0) {
-              fragment.delete(0, fragment.length);
-            }
-            // 2. Apply new content from tempDoc
-            const update = Y.encodeStateAsUpdate(tempDoc);
-            Y.applyUpdate(ydoc, update);
-          });
+    return new Promise<any>((resolve, reject) => {
+      let provider: HocuspocusProvider | undefined;
+      let applied = false; // onSynced may fire again on reconnect — apply once.
+      let settled = false;
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
+      let persistTimer: ReturnType<typeof setTimeout> | undefined;
+      let unsyncedHandler: ((data: { number: number }) => void) | undefined;
 
-          console.error(
-            "Content replaced. Returning success to user immediately (Background persistence)...",
-          );
-          clearTimeout(timer);
-          resolve();
-
-          // Keep connection open in background for save/sync (Docmost has 10s debounce)
-          setTimeout(() => {
+      const cleanup = () => {
+        if (connectTimer) clearTimeout(connectTimer);
+        if (persistTimer) clearTimeout(persistTimer);
+        if (provider) {
+          if (unsyncedHandler) {
             try {
-              console.error(`Closing background connection for page ${pageId}`);
-              provider.destroy();
+              provider.off("unsyncedChanges", unsyncedHandler);
             } catch (err) {}
-          }, 15000);
-        } catch (e) {
-          clearTimeout(timer);
-          provider.destroy();
-          reject(e);
+          }
+          try {
+            provider.destroy();
+          } catch (err) {}
         }
-      },
-      onAuthenticationFailed: () => {
-        clearTimeout(timer);
-        provider.destroy();
-        reject(new Error("Authentication failed for collaboration connection"));
-      },
+      };
+
+      const finish = (err: Error | null, value?: any) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(value);
+      };
+
+      connectTimer = setTimeout(() => {
+        finish(new Error("Connection timeout to collaboration server"));
+      }, CONNECT_TIMEOUT_MS);
+
+      // Resolve once the server has acknowledged our update. The provider
+      // increments unsyncedChanges when our local update is sent and
+      // decrements it when the server replies with a SyncStatus(applied=true);
+      // reaching 0 means the authoritative in-memory ydoc on the server now
+      // contains our write.
+      const waitForPersistence = () => {
+        if (settled) return;
+        if (!provider || provider.unsyncedChanges === 0) {
+          finish(null, lastWrittenDoc);
+          return;
+        }
+        persistTimer = setTimeout(() => {
+          finish(
+            new Error(
+              "Timeout waiting for collaboration server to persist the update",
+            ),
+          );
+        }, PERSIST_TIMEOUT_MS);
+        unsyncedHandler = (data: { number: number }) => {
+          if (data.number === 0) {
+            finish(null, lastWrittenDoc);
+          }
+        };
+        provider.on("unsyncedChanges", unsyncedHandler);
+      };
+
+      let lastWrittenDoc: any;
+
+      provider = new HocuspocusProvider({
+        url: wsUrl,
+        name: `page.${pageId}`,
+        document: ydoc,
+        token: collabToken,
+        // @ts-ignore - Required for Node.js environment
+        WebSocketPolyfill: WebSocket,
+        onConnect: () => console.error("WS Connect"),
+        // An unexpected disconnect/close while we are still waiting (during the
+        // connect-wait before onSynced, or during the persistence wait after the
+        // write) means the update will never be acknowledged — surface it now
+        // instead of hanging until the connect/persist timeout fires. `finish`
+        // is idempotent via the `settled` flag, so the onClose that our own
+        // cleanup()->provider.destroy() triggers (after settled=true is set) is
+        // a harmless no-op and cannot cause a double-resolve.
+        onDisconnect: () => {
+          console.error("WS Disconnect");
+          finish(
+            new Error(
+              "Collaboration connection closed before the update was persisted/synced",
+            ),
+          );
+        },
+        onClose: () => {
+          console.error("WS Close");
+          finish(
+            new Error(
+              "Collaboration connection closed before the update was persisted/synced",
+            ),
+          );
+        },
+        onSynced: () => {
+          if (applied || settled) return;
+          applied = true;
+          console.error("Connected and synced!");
+
+          // CRITICAL: everything between reading the live doc and writing it
+          // back must stay synchronous (no await). While the JS event loop is
+          // not yielded, no incoming remote update can interleave, so any
+          // already-synced concurrent edits are preserved in liveDoc.
+          let newDoc: any;
+          try {
+            let liveDoc = TiptapTransformer.fromYdoc(ydoc, "default");
+            if (
+              !liveDoc ||
+              typeof liveDoc !== "object" ||
+              !Array.isArray(liveDoc.content)
+            ) {
+              liveDoc = { type: "doc", content: [] };
+            }
+
+            newDoc = transform(liveDoc);
+
+            if (newDoc == null) {
+              // Transform aborted — write nothing, return the live doc.
+              lastWrittenDoc = liveDoc;
+              finish(null, liveDoc);
+              return;
+            }
+
+            const tempDoc = TiptapTransformer.toYdoc(
+              newDoc,
+              "default",
+              docmostExtensions,
+            );
+            // Fetch the fragment immediately before the transact that mutates
+            // it, rather than reusing a handle grabbed across the transform.
+            const fragment = ydoc.getXmlFragment("default");
+            ydoc.transact(() => {
+              if (fragment.length > 0) {
+                fragment.delete(0, fragment.length);
+              }
+              Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(tempDoc));
+            });
+          } catch (e) {
+            // Includes errors thrown by transform (e.g. "afterText not found",
+            // "text not found"): propagate them verbatim to the caller.
+            finish(e instanceof Error ? e : new Error(String(e)));
+            return;
+          }
+
+          lastWrittenDoc = newDoc;
+          console.error("Content written, waiting for server to persist...");
+          waitForPersistence();
+        },
+        onAuthenticationFailed: () => {
+          finish(
+            new Error("Authentication failed for collaboration connection"),
+          );
+        },
+      });
     });
   });
+}
+
+/**
+ * Replace the live content of a page over the collaboration websocket.
+ * Accepts a ready ProseMirror JSON document; the caller controls whether
+ * it was produced from markdown (ids regenerate) or edited in place
+ * (existing block ids preserved).
+ *
+ * This is an intentional full replace (used by update_page / update_page_json),
+ * but now runs under the per-page lock and waits for server persistence via
+ * mutatePageContent.
+ */
+export async function replacePageContent(
+  pageId: string,
+  prosemirrorDoc: any,
+  collabToken: string,
+  baseUrl: string,
+): Promise<void> {
+  // Fail fast on a bad document instead of deferring the failure into the
+  // collaboration write (where TiptapTransformer.toYdoc(undefined) used to
+  // throw). The transform must return a valid ProseMirror doc.
+  if (
+    prosemirrorDoc == null ||
+    typeof prosemirrorDoc !== "object" ||
+    prosemirrorDoc.type !== "doc"
+  ) {
+    throw new Error("replacePageContent: invalid ProseMirror document");
+  }
+  await mutatePageContent(pageId, collabToken, baseUrl, () => prosemirrorDoc);
 }
 
 /**
@@ -167,5 +316,5 @@ export async function updatePageContentRealtime(
   baseUrl: string,
 ): Promise<void> {
   const tiptapJson = await markdownToProseMirror(markdownContent);
-  return replacePageContent(pageId, tiptapJson, collabToken, baseUrl);
+  await mutatePageContent(pageId, collabToken, baseUrl, () => tiptapJson);
 }
