@@ -441,6 +441,12 @@ server.registerTool(
     const finalParentId =
       parentPageId === "" || parentPageId === "null" ? null : parentPageId;
 
+    // Cheap cycle guard: a page cannot be moved directly under itself.
+    // (Deeper descendant-cycle detection is intentionally out of scope.)
+    if (finalParentId !== null && finalParentId === pageId) {
+      throw new Error("cannot move a page under itself");
+    }
+
     const result = await docmostClient.movePage(
       pageId,
       finalParentId || null,
@@ -548,9 +554,11 @@ server.registerTool(
         ),
       selection: z
         .string()
+        // Enforce the documented 250-char cap to match the description above.
+        .max(250)
         .optional()
         .describe(
-          "Selected text for inline comments (max 250 chars). Required when type is 'inline'.",
+          "For an inline comment, the EXACT text in the page to anchor/highlight the comment on (the first occurrence of this text is wrapped in a comment mark). Max 250 chars. Required when type is 'inline'.",
         ),
       parentCommentId: z
         .string()

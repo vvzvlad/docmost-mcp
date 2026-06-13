@@ -73,6 +73,8 @@ export function filterComment(comment: any, markdownContent?: string) {
     creatorName: comment.creator?.name || null,
     createdAt: comment.createdAt,
     editedAt: comment.editedAt || null,
+    resolvedAt: comment.resolvedAt || null,
+    resolvedById: comment.resolvedById || null,
   };
 }
 

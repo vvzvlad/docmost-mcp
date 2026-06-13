@@ -5,6 +5,27 @@
 export function convertProseMirrorToMarkdown(content: any): string {
   if (!content || !content.content) return "";
 
+  // Escape characters that could break out of an HTML double-quoted attribute
+  // value. Stored node attributes (textAlign, colors, image src) are
+  // interpolated into raw HTML below; without escaping a value like
+  // `red"><script>` could inject markup. Escaping " and the angle brackets
+  // (plus & to avoid double-decoding) keeps such values inert.
+  const escapeHtmlAttr = (value: string): string =>
+    String(value)
+      .replace(/&/g, "&amp;")
+      .replace(/"/g, "&quot;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+
+  // Percent-encode characters that would break out of a markdown URL target
+  // (...) — whitespace/newlines and parentheses — so a stored src stays a
+  // single inert token (used for image/video/youtube srcs).
+  const encodeMdUrl = (value: unknown): string =>
+    String(value || "")
+      .replace(/\s/g, (c: string) => (c === " " ? "%20" : encodeURIComponent(c)))
+      .replace(/\(/g, "%28")
+      .replace(/\)/g, "%29");
+
   const processNode = (node: any): string => {
     const type = node.type;
     const nodeContent = node.content || [];
@@ -17,7 +38,7 @@ export function convertProseMirrorToMarkdown(content: any): string {
         const text = nodeContent.map(processNode).join("");
         const align = node.attrs?.textAlign;
         if (align && align !== "left") {
-          return `<div align="${align}">${text}</div>`;
+          return `<div align="${escapeHtmlAttr(align)}">${text}</div>`;
         }
         return text || "";
 
@@ -41,9 +62,19 @@ export function convertProseMirrorToMarkdown(content: any): string {
               case "code":
                 textContent = `\`${textContent}\``;
                 break;
-              case "link":
-                textContent = `[${textContent}](${mark.attrs?.href || ""})`;
+              case "link": {
+                const href = mark.attrs?.href || "";
+                const title = mark.attrs?.title;
+                if (title) {
+                  // Emit the optional markdown link title; escape an embedded
+                  // double-quote so it cannot terminate the title string early.
+                  const safeTitle = String(title).replace(/"/g, '\\"');
+                  textContent = `[${textContent}](${href} "${safeTitle}")`;
+                } else {
+                  textContent = `[${textContent}](${href})`;
+                }
                 break;
+              }
               case "strike":
                 textContent = `~~${textContent}~~`;
                 break;
@@ -58,11 +89,11 @@ export function convertProseMirrorToMarkdown(content: any): string {
                 break;
               case "highlight":
                 const color = mark.attrs?.color || "yellow";
-                textContent = `<mark style="background-color: ${color}">${textContent}</mark>`;
+                textContent = `<mark style="background-color: ${escapeHtmlAttr(color)}">${textContent}</mark>`;
                 break;
               case "textStyle":
                 if (mark.attrs?.color) {
-                  textContent = `<span style="color: ${mark.attrs.color}">${textContent}</span>`;
+                  textContent = `<span style="color: ${escapeHtmlAttr(mark.attrs.color)}">${textContent}</span>`;
                 }
                 break;
             }
@@ -72,7 +103,12 @@ export function convertProseMirrorToMarkdown(content: any): string {
 
       case "codeBlock":
         const language = node.attrs?.language || "";
-        const code = nodeContent.map(processNode).join("");
+        // Trim a single trailing newline so a code block does not gain a
+        // spurious blank line on each markdown round-trip.
+        const code = nodeContent
+          .map(processNode)
+          .join("")
+          .replace(/\n$/, "");
         return "```" + language + "\n" + code + "\n```";
 
       case "bulletList":
@@ -115,21 +151,27 @@ export function convertProseMirrorToMarkdown(content: any): string {
         return "---";
 
       case "hardBreak":
-        return "\n";
+        // Two trailing spaces before the newline encode a markdown hard break;
+        // a bare "\n" would be reimported as a soft break and lost.
+        return "  \n";
 
       case "image":
         const imgAlt = node.attrs?.alt || "";
-        const imgSrc = node.attrs?.src || "";
+        // Neutralize characters that could break out of the markdown image
+        // URL: spaces/newlines and parentheses would terminate the (...) target
+        // and let a stored src inject following markdown/HTML. Percent-encode
+        // them so the URL stays a single inert token.
+        const imgSrc = encodeMdUrl(node.attrs?.src);
         // No "caption" attribute exists in the Docmost image schema, so we do
         // not emit one (the previous caption branch was dead).
         return `![${imgAlt}](${imgSrc})`;
 
       case "video":
-        const videoSrc = node.attrs?.src || "";
+        const videoSrc = encodeMdUrl(node.attrs?.src);
         return `🎥 [Video](${videoSrc})`;
 
       case "youtube":
-        const youtubeUrl = node.attrs?.src || "";
+        const youtubeUrl = encodeMdUrl(node.attrs?.src);
         return `📺 [YouTube Video](${youtubeUrl})`;
 
       case "table": {
@@ -162,11 +204,13 @@ export function convertProseMirrorToMarkdown(content: any): string {
 
       case "tableCell":
       case "tableHeader": {
-        // Escape pipes and collapse newlines so a cell containing "|" or a
+        // Join multiple block children with a space (not "") so adjacent blocks
+        // like a paragraph followed by a list don't collide into "line1- a".
+        // Then collapse newlines and escape pipes so a cell containing "|" or a
         // line break cannot corrupt the surrounding GFM row.
         return nodeContent
           .map(processNode)
-          .join("")
+          .join(" ")
           .replace(/\r?\n/g, " ")
           .replace(/\|/g, "\\|");
       }
@@ -223,14 +267,53 @@ export function convertProseMirrorToMarkdown(content: any): string {
     }
   };
 
+  // Indent the rendered children of a list item under a marker prefix.
+  // Each child block is a (possibly multi-line) string. The very first physical
+  // line of the first child carries the marker (e.g. "- " or "1. "); EVERY
+  // other line — the remaining lines of the first child AND all lines of every
+  // subsequent child (nested lists, code blocks, extra paragraphs) — is indented
+  // to align under the marker. Without indenting these continuation lines, the
+  // 2nd/3rd line of a nested child collapses to column 0 and escapes the list.
+  //
+  // The continuation indent MUST equal the LIST marker width, which is not the
+  // same as the visible prefix width:
+  //   - bullet "- "          -> 2 columns
+  //   - task   "- [ ] "      -> marker is still "- " (the "[ ] " is content), 2
+  //   - ordered "1. "/"10. " -> 3/4 columns, scaling with the number's digits
+  // CommonMark anchors nested content to the marker column, so an ordered item
+  // indented to only 2 columns would be re-parsed as a sibling/loose content on
+  // re-import. Callers therefore pass the exact indent width to use.
+  const indentItemChildren = (
+    childStrings: string[],
+    prefix: string,
+    indentWidth: number,
+  ): string => {
+    const indent = " ".repeat(indentWidth);
+    const lines: string[] = [];
+    childStrings.forEach((child, childIndex) => {
+      child.split("\n").forEach((line, lineIndex) => {
+        if (childIndex === 0 && lineIndex === 0) {
+          // First physical line of the first block gets the marker.
+          lines.push(`${prefix} ${line}`);
+        } else {
+          // Indent every continuation line by the marker width; keep blank
+          // lines blank rather than emitting trailing whitespace.
+          lines.push(line.length ? `${indent}${line}` : "");
+        }
+      });
+    });
+    return lines.join("\n");
+  };
+
   const processListItem = (item: any, prefix: string): string => {
     const itemContent = item.content || [];
-    const lines = itemContent.map(processNode);
-    return lines
-      .map((line: string, i: number) =>
-        i === 0 ? `${prefix} ${line}` : `  ${line}`,
-      )
-      .join("\n");
+    const childStrings = itemContent.map(processNode);
+    if (childStrings.length === 0) return prefix;
+    // The rendered marker is `${prefix} ` (prefix + one space), so its width —
+    // and thus the continuation indent — is prefix.length + 1. This is correct
+    // for both bullet ("-" -> 2) and ordered ("1." -> 3, "10." -> 4) markers,
+    // since for those the visible prefix IS the list marker.
+    return indentItemChildren(childStrings, prefix, prefix.length + 1);
   };
 
   const processTaskItem = (item: any): string => {
@@ -238,19 +321,14 @@ export function convertProseMirrorToMarkdown(content: any): string {
     const checkbox = checked ? "[x]" : "[ ]";
     const prefix = `- ${checkbox}`;
     const itemContent = item.content || [];
-    // Mirror processListItem: the first child block follows the checkbox
-    // marker; subsequent block children and nested lists are indented (2
-    // spaces) so they stay part of this task item instead of being
-    // concatenated onto the checkbox line.
-    const lines = itemContent.map(processNode);
+    const childStrings = itemContent.map(processNode);
     // An empty task item still needs its checkbox marker; without this guard
-    // the join below produces "" and the "- [ ]"/"- [x]" row disappears.
-    if (lines.length === 0) return prefix;
-    return lines
-      .map((line: string, i: number) =>
-        i === 0 ? `${prefix} ${line}` : `  ${line}`,
-      )
-      .join("\n");
+    // the indent below produces "" and the "- [ ]"/"- [x]" row disappears.
+    if (childStrings.length === 0) return prefix;
+    // The list marker for a task item is just "- " (2 columns); the "[ ] "/"[x] "
+    // checkbox is item content, NOT part of the marker. So the continuation
+    // indent is a fixed 2 — do NOT derive it from the wider prefix.length.
+    return indentItemChildren(childStrings, prefix, 2);
   };
 
   return processNode(content).trim();

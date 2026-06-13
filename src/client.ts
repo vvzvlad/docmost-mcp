@@ -1,6 +1,6 @@
 import FormData from "form-data";
 import axios, { AxiosInstance } from "axios";
-import { readFileSync } from "fs";
+import { readFileSync, statSync } from "fs";
 import { basename, extname } from "path";
 import {
   filterWorkspace,
@@ -10,13 +10,20 @@ import {
   filterComment,
   filterSearchResult,
 } from "./lib/filters.js";
+import { HocuspocusProvider } from "@hocuspocus/provider";
+import { TiptapTransformer } from "@hocuspocus/transformer";
+import * as Y from "yjs";
+import WebSocket from "ws";
 import { convertProseMirrorToMarkdown } from "./lib/markdown-converter.js";
 import {
   updatePageContentRealtime,
   replacePageContent,
   markdownToProseMirror,
   mutatePageContent,
+  buildCollabWsUrl,
 } from "./lib/collaboration.js";
+import { docmostExtensions } from "./lib/docmost-schema.js";
+import { withPageLock } from "./lib/page-lock.js";
 import { applyTextEdits, TextEdit, TextEditResult } from "./lib/json-edit.js";
 import { getCollabToken, performLogin } from "./lib/auth-utils.js";
 
@@ -26,6 +33,11 @@ export class DocmostClient {
   private apiUrl: string;
   private email: string;
   private password: string;
+  // In-flight login dedup: when the token expires, the 401 interceptor,
+  // ensureAuthenticated, getCollabTokenWithReauth and the two multipart retries
+  // can all call login() at once. Memoizing a single promise collapses that
+  // thundering herd into ONE /auth/login request that everyone awaits.
+  private loginPromise: Promise<void> | null = null;
 
   constructor(baseURL: string, email: string, password: string) {
     this.apiUrl = baseURL;
@@ -65,8 +77,12 @@ export class DocmostClient {
             return Promise.reject(error);
           }
           // Re-issue the original request with the freshly minted Bearer token.
+          // Read it from the default header that login() just set, not from
+          // this.token, to avoid a theoretical "Bearer null" if this.token was
+          // cleared between login() resolving and this point.
           config.headers = config.headers || {};
-          config.headers["Authorization"] = `Bearer ${this.token}`;
+          config.headers["Authorization"] =
+            this.client.defaults.headers.common["Authorization"];
           return this.client.request(config);
         }
 
@@ -81,9 +97,20 @@ export class DocmostClient {
   }
 
   async login() {
-    this.token = await performLogin(this.apiUrl, this.email, this.password);
-    this.client.defaults.headers.common["Authorization"] =
-      `Bearer ${this.token}`;
+    // Reuse an in-flight login if one is already running so concurrent callers
+    // share a single /auth/login request instead of each issuing their own.
+    if (!this.loginPromise) {
+      this.loginPromise = performLogin(this.apiUrl, this.email, this.password)
+        .then((token) => {
+          this.token = token;
+          this.client.defaults.headers.common["Authorization"] =
+            `Bearer ${token}`;
+        })
+        .finally(() => {
+          this.loginPromise = null;
+        });
+    }
+    return this.loginPromise;
   }
 
   async ensureAuthenticated() {
@@ -120,6 +147,172 @@ export class DocmostClient {
       }
       throw e;
     }
+  }
+
+  /**
+   * Connect to the collaboration websocket, read the live doc, apply
+   * `transform`, write the result, and wait for the server to persist it —
+   * WITHOUT acquiring the per-page lock.
+   *
+   * This mirrors collaboration.mutatePageContent EXCEPT that it does not call
+   * withPageLock. It exists solely so replaceImage can hold ONE withPageLock
+   * across its scan -> upload -> write sequence: the per-page mutex is NOT
+   * reentrant, so calling the normal (self-locking) mutatePageContent inside an
+   * outer withPageLock for the same pageId would deadlock. The caller MUST hold
+   * the page lock for the whole operation; this helper assumes that invariant.
+   *
+   * `transform` receives the live ProseMirror doc and returns the NEW full doc
+   * to write, or `null` to abort with no write. Errors thrown by `transform`
+   * propagate to the caller.
+   */
+  private mutateLiveContentUnlocked(
+    pageId: string,
+    collabToken: string,
+    transform: (liveDoc: any) => any | null,
+  ): Promise<any> {
+    const CONNECT_TIMEOUT_MS = 25000;
+    const PERSIST_TIMEOUT_MS = 20000;
+    const ydoc = new Y.Doc();
+    const wsUrl = buildCollabWsUrl(this.apiUrl);
+
+    return new Promise<any>((resolve, reject) => {
+      let provider: HocuspocusProvider | undefined;
+      let applied = false; // onSynced may fire again on reconnect — apply once.
+      let settled = false;
+      let connectionLost = false;
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
+      let persistTimer: ReturnType<typeof setTimeout> | undefined;
+      let unsyncedHandler: ((data: { number: number }) => void) | undefined;
+      let lastWrittenDoc: any;
+
+      const cleanup = () => {
+        if (connectTimer) clearTimeout(connectTimer);
+        if (persistTimer) clearTimeout(persistTimer);
+        if (provider) {
+          if (unsyncedHandler) {
+            try {
+              provider.off("unsyncedChanges", unsyncedHandler);
+            } catch (err) {}
+          }
+          try {
+            provider.destroy();
+          } catch (err) {}
+        }
+      };
+
+      const finish = (err: Error | null, value?: any) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve(value);
+      };
+
+      connectTimer = setTimeout(() => {
+        finish(new Error("Connection timeout to collaboration server"));
+      }, CONNECT_TIMEOUT_MS);
+
+      const waitForPersistence = () => {
+        if (settled) return;
+        if (!provider) {
+          finish(new Error("collab provider gone before persistence"));
+          return;
+        }
+        if (provider.unsyncedChanges === 0) {
+          finish(null, lastWrittenDoc);
+          return;
+        }
+        persistTimer = setTimeout(() => {
+          finish(
+            new Error(
+              "Timeout waiting for collaboration server to persist the update",
+            ),
+          );
+        }, PERSIST_TIMEOUT_MS);
+        unsyncedHandler = (data: { number: number }) => {
+          if (data.number === 0 && !connectionLost) {
+            finish(null, lastWrittenDoc);
+          }
+        };
+        provider.on("unsyncedChanges", unsyncedHandler);
+      };
+
+      provider = new HocuspocusProvider({
+        url: wsUrl,
+        name: `page.${pageId}`,
+        document: ydoc,
+        token: collabToken,
+        // @ts-ignore - Required for Node.js environment
+        WebSocketPolyfill: WebSocket,
+        onDisconnect: () => {
+          connectionLost = true;
+          finish(
+            new Error(
+              "Collaboration connection closed before the update was persisted/synced",
+            ),
+          );
+        },
+        onClose: () => {
+          connectionLost = true;
+          finish(
+            new Error(
+              "Collaboration connection closed before the update was persisted/synced",
+            ),
+          );
+        },
+        onSynced: () => {
+          if (applied || settled) return;
+          applied = true;
+
+          // CRITICAL: keep everything between reading and writing the live doc
+          // synchronous (no await) so no remote update can interleave.
+          let newDoc: any;
+          try {
+            let liveDoc = TiptapTransformer.fromYdoc(ydoc, "default");
+            if (
+              !liveDoc ||
+              typeof liveDoc !== "object" ||
+              !Array.isArray(liveDoc.content)
+            ) {
+              liveDoc = { type: "doc", content: [] };
+            }
+
+            newDoc = transform(liveDoc);
+
+            if (newDoc == null) {
+              // Transform aborted — write nothing, return the live doc.
+              lastWrittenDoc = liveDoc;
+              finish(null, liveDoc);
+              return;
+            }
+
+            const tempDoc = TiptapTransformer.toYdoc(
+              newDoc,
+              "default",
+              docmostExtensions,
+            );
+            const fragment = ydoc.getXmlFragment("default");
+            ydoc.transact(() => {
+              if (fragment.length > 0) {
+                fragment.delete(0, fragment.length);
+              }
+              Y.applyUpdate(ydoc, Y.encodeStateAsUpdate(tempDoc));
+            });
+          } catch (e) {
+            finish(e instanceof Error ? e : new Error(String(e)));
+            return;
+          }
+
+          lastWrittenDoc = newDoc;
+          waitForPersistence();
+        },
+        onAuthenticationFailed: () => {
+          finish(
+            new Error("Authentication failed for collaboration connection"),
+          );
+        },
+      });
+    });
   }
 
   /**
@@ -205,14 +398,92 @@ export class DocmostClient {
     return items.map((page: any) => filterPage(page));
   }
 
-  async listSidebarPages(spaceId: string, pageId: string) {
+  /**
+   * List sidebar pages for a space. With no pageId the request returns the
+   * space ROOT pages; with a pageId it returns the direct CHILDREN of that
+   * page. pageId is therefore optional and is only included in the POST body
+   * when provided (an empty/undefined pageId would otherwise change the
+   * semantics on the server).
+   */
+  async listSidebarPages(spaceId: string, pageId?: string) {
     await this.ensureAuthenticated();
-    const response = await this.client.post("/pages/sidebar-pages", {
-      spaceId,
-      pageId,
-      page: 1,
-    });
-    return response.data?.data?.items || [];
+
+    // Paginate: the endpoint returns server-paged children, so posting only
+    // { page: 1 } silently dropped every child beyond the first page. Loop on
+    // meta.hasNextPage (with a MAX_PAGES ceiling like paginateAll, guarding
+    // against a stuck hasNextPage flag) and accumulate all children.
+    const MAX_PAGES = 50;
+    let page = 1;
+    let allItems: any[] = [];
+    let hasNextPage = true;
+
+    while (hasNextPage && page <= MAX_PAGES) {
+      // Only send pageId when scoping to a page's children; omit it for roots.
+      const payload: Record<string, any> = { spaceId, page };
+      if (pageId) payload.pageId = pageId;
+
+      const response = await this.client.post("/pages/sidebar-pages", payload);
+      const data = response.data?.data ?? response.data;
+      const items = data?.items || [];
+      allItems = allItems.concat(items);
+
+      hasNextPage = data?.meta?.hasNextPage || false;
+      page++;
+    }
+
+    return allItems;
+  }
+
+  /**
+   * Enumerate EVERY page in a space (or in a subtree, when rootPageId is given)
+   * by walking the sidebar-pages tree.
+   *
+   * Starting set: the children of rootPageId when provided, otherwise the
+   * space root pages. From there it does an iterative breadth-first walk: each
+   * node is collected, and when node.hasChildren is true its direct children
+   * are fetched via listSidebarPages(spaceId, node.id) and enqueued.
+   *
+   * This replaces the old "/pages/recent" enumeration, which is a bounded
+   * recent-activity feed (~5000 cap) and therefore misses comments on older
+   * pages that were never recently touched.
+   *
+   * Safeguards: a `visited` Set of page ids prevents re-processing a node
+   * (cycles / duplicate references), and a hard node cap bounds pathological
+   * trees so the walk always terminates.
+   */
+  private async enumerateSpacePages(
+    spaceId: string,
+    rootPageId?: string,
+  ): Promise<any[]> {
+    const MAX_NODES = 10000;
+    const result: any[] = [];
+    const visited = new Set<string>();
+
+    // Seed the queue with the starting level (subtree children or roots).
+    const queue: any[] = await this.listSidebarPages(spaceId, rootPageId);
+
+    while (queue.length > 0 && result.length < MAX_NODES) {
+      const node = queue.shift();
+      if (!node || typeof node !== "object" || !node.id) continue;
+
+      // Skip already-seen ids to guard against cycles / duplicate references.
+      if (visited.has(node.id)) continue;
+      visited.add(node.id);
+
+      result.push(node);
+
+      if (node.hasChildren) {
+        try {
+          const children = await this.listSidebarPages(spaceId, node.id);
+          for (const child of children) queue.push(child);
+        } catch (e: any) {
+          // A failure fetching one node's children must not abort the whole
+          // walk: skip this branch and keep enumerating the rest.
+        }
+      }
+    }
+
+    return result;
   }
 
   /** Raw page info including the ProseMirror JSON content and slugId. */
@@ -371,19 +642,18 @@ export class DocmostClient {
       await updatePageContentRealtime(pageId, content, collabToken, this.apiUrl);
     } catch (error: any) {
       // Verbose diagnostics (incl. anything that could expose a token prefix)
-      // are gated behind DEBUG; the thrown Error below stays intact.
+      // are gated behind DEBUG; the thrown Error below carries no token data.
       if (process.env.DEBUG) {
         console.error(
           "Failed to update page content via realtime collaboration:",
           error,
         );
+        const tokenPreview = collabToken
+          ? collabToken.substring(0, 15) + "..."
+          : "null";
+        console.error(`Collab token preview: ${tokenPreview}`);
       }
-      const tokenPreview = collabToken
-        ? collabToken.substring(0, 15) + "..."
-        : "null";
-      throw new Error(
-        `Failed to update page content: ${error.message} (Token: ${tokenPreview})`,
-      );
+      throw new Error(`Failed to update page content: ${error.message}`);
     }
 
     return {
@@ -392,6 +662,109 @@ export class DocmostClient {
       message: "Page updated successfully.",
       pageId: pageId,
     };
+  }
+
+  /**
+   * Validate a URL string against a scheme allowlist for a given context.
+   *
+   * The markdown link path enforces safe schemes via TipTap, but the raw
+   * JSON path (updatePageJson) bypasses that — so this is the sanitization
+   * choke point for ProseMirror JSON written directly by the caller.
+   *
+   * - "link":  reject javascript:, vbscript:, data: (any scheme that can
+   *            execute or smuggle script when the href is clicked).
+   * - "src":   allow only http(s):, mailto:, /api/files paths, or a
+   *            scheme-less relative/absolute path; reject
+   *            javascript:/vbscript:/data:/file:.
+   */
+  private isSafeUrl(url: unknown, context: "link" | "src"): boolean {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (trimmed === "") return true; // empty href/src is harmless
+
+    // Extract a leading "scheme:" if present. A scheme must start with a
+    // letter and contain only letters/digits/+/-/. before the colon. Strip
+    // whitespace and ASCII control chars first so a tab/newline embedded in
+    // the scheme cannot smuggle a dangerous scheme past the check.
+    const cleaned = trimmed.replace(/[\s\x00-\x1f]+/g, "");
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(cleaned);
+    const scheme = schemeMatch ? schemeMatch[1].toLowerCase() : null;
+
+    const dangerous = new Set(["javascript", "vbscript", "data", "file"]);
+
+    if (context === "link") {
+      if (scheme === null) return true; // relative/anchor link is fine
+      // For links, data: is also blocked (can carry script payloads).
+      return !new Set(["javascript", "vbscript", "data"]).has(scheme);
+    }
+
+    // context === "src"
+    if (scheme === null) return true; // relative/absolute path (incl. /api/files)
+    if (dangerous.has(scheme)) return false;
+    return scheme === "http" || scheme === "https" || scheme === "mailto";
+  }
+
+  /**
+   * Recursively walk a ProseMirror doc and reject any unsafe URL on a link
+   * mark href or on a media node's src/url. Media nodes covered: image,
+   * attachment, video, plus embed (rendered as an iframe), youtube, drawio
+   * and excalidraw — all of which carry a user-controlled URL that Docmost
+   * renders. Throws a clear error on the first violation. A max-depth guard
+   * turns an over-deep document into a clean error instead of a RangeError
+   * stack overflow.
+   */
+  private validateDocUrls(node: any, depth: number = 0): void {
+    const MAX_DEPTH = 200;
+    if (depth > MAX_DEPTH) {
+      throw new Error(
+        `document nesting exceeds the maximum depth of ${MAX_DEPTH}`,
+      );
+    }
+    if (!node || typeof node !== "object") return;
+
+    // Link marks on text nodes: validate the href.
+    if (Array.isArray(node.marks)) {
+      for (const mark of node.marks) {
+        if (mark && mark.type === "link" && mark.attrs) {
+          if (!this.isSafeUrl(mark.attrs.href, "link")) {
+            throw new Error(
+              `unsafe link href rejected: "${mark.attrs.href}"`,
+            );
+          }
+        }
+      }
+    }
+
+    // Media nodes: validate src/url against the stricter src allowlist.
+    // embed renders as an iframe (highest risk); youtube/drawio/excalidraw
+    // likewise carry a user-controlled URL Docmost renders, so they get the
+    // same scheme check as image/attachment/video.
+    if (
+      node.type === "image" ||
+      node.type === "attachment" ||
+      node.type === "video" ||
+      node.type === "embed" ||
+      node.type === "youtube" ||
+      node.type === "drawio" ||
+      node.type === "excalidraw" ||
+      node.type === "audio" ||
+      node.type === "pdf"
+    ) {
+      const attrs = node.attrs || {};
+      for (const key of ["src", "url"]) {
+        if (attrs[key] != null && !this.isSafeUrl(attrs[key], "src")) {
+          throw new Error(
+            `unsafe ${node.type} ${key} rejected: "${attrs[key]}"`,
+          );
+        }
+      }
+    }
+
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) {
+        this.validateDocUrls(child, depth + 1);
+      }
+    }
   }
 
   /** Replace page content with a raw ProseMirror JSON document (lossless). */
@@ -416,6 +789,11 @@ export class DocmostClient {
           "where content is an array of nodes each having a string `type`",
       );
     }
+
+    // Sanitize URLs before writing. This closes the JSON-path bypass: unlike
+    // the markdown link path (which TipTap sanitizes), raw JSON could otherwise
+    // inject javascript:/data: link hrefs or media srcs straight into the doc.
+    this.validateDocUrls(doc);
 
     if (title) {
       await this.client.post("/pages/update", { pageId, title });
@@ -554,6 +932,23 @@ export class DocmostClient {
 
   // --- Comment methods (ported from upstream PR #3 by Max Nikitin) ---
 
+  /**
+   * Normalize a comment's `content` into a ProseMirror doc object before
+   * markdown conversion. createComment/updateComment send content as a
+   * JSON.stringify(...) STRING, and the server stores it as-is, so on read it
+   * comes back as a string. convertProseMirrorToMarkdown returns "" for a
+   * string, so parse it first (guarded — fall back to the raw value on any
+   * parse failure so a non-JSON legacy value is still handled gracefully).
+   */
+  private parseCommentContent(content: any): any {
+    if (typeof content !== "string") return content;
+    try {
+      return JSON.parse(content);
+    } catch {
+      return content;
+    }
+  }
+
   /** List all comments on a page (cursor-paginated), content as markdown. */
   async listComments(pageId: string) {
     await this.ensureAuthenticated();
@@ -573,7 +968,9 @@ export class DocmostClient {
 
     return allComments.map((comment: any) => {
       const markdown = comment.content
-        ? convertProseMirrorToMarkdown(comment.content)
+        ? convertProseMirrorToMarkdown(
+            this.parseCommentContent(comment.content),
+          )
         : "";
       return filterComment(comment, markdown);
     });
@@ -584,7 +981,7 @@ export class DocmostClient {
     const response = await this.client.post("/comments/info", { commentId });
     const comment = response.data.data || response.data;
     const markdown = comment.content
-      ? convertProseMirrorToMarkdown(comment.content)
+      ? convertProseMirrorToMarkdown(this.parseCommentContent(comment.content))
       : "";
     return {
       data: filterComment(comment, markdown),
@@ -614,12 +1011,113 @@ export class DocmostClient {
     const response = await this.client.post("/comments/create", payload);
     const comment = response.data.data || response.data;
     const markdown = comment.content
-      ? convertProseMirrorToMarkdown(comment.content)
+      ? convertProseMirrorToMarkdown(this.parseCommentContent(comment.content))
       : content;
-    return {
+    const result: any = {
       data: filterComment(comment, markdown),
       success: true,
     };
+
+    // Anchor the comment in the document. The /comments/create API records the
+    // comment + its `selection` text, but it does NOT insert the comment MARK
+    // into the page content, so without this the inline comment has no
+    // highlight/anchor and is not clickable. Only top-level inline comments are
+    // anchored: replies (parentCommentId set) inherit their parent's anchor,
+    // and page-type comments have no text range.
+    if (type === "inline" && selection && !parentCommentId && comment?.id) {
+      const newCommentId: string = comment.id;
+      let anchored = false;
+      try {
+        const collabToken = await this.getCollabTokenWithReauth();
+        await mutatePageContent(
+          pageId,
+          collabToken,
+          this.apiUrl,
+          (liveDoc) => {
+            const doc =
+              liveDoc && liveDoc.type === "doc"
+                ? liveDoc
+                : { type: "doc", content: [] };
+
+            // Find the FIRST text node containing the selection text, then
+            // split it into before / marked / after, copying the node's
+            // existing marks onto all three parts and adding the comment mark
+            // only to the middle part. Returns true once a match is wrapped.
+            const wrapInFirstMatch = (
+              nodes: any[],
+              depth: number,
+            ): boolean => {
+              const MAX_DEPTH = 200;
+              if (depth > MAX_DEPTH || !Array.isArray(nodes)) return false;
+              for (let i = 0; i < nodes.length; i++) {
+                const n = nodes[i];
+                if (!n || typeof n !== "object") continue;
+                if (
+                  n.type === "text" &&
+                  typeof n.text === "string" &&
+                  n.text.includes(selection)
+                ) {
+                  const idx = n.text.indexOf(selection);
+                  const before = n.text.slice(0, idx);
+                  const middleText = selection;
+                  const after = n.text.slice(idx + selection.length);
+                  const baseMarks = Array.isArray(n.marks) ? n.marks : [];
+                  // Drop any pre-existing comment mark from the marks applied to
+                  // the middle fragment so it ends up with exactly one comment
+                  // mark (the new one) rather than two. Other fragments and the
+                  // base marks list are left untouched.
+                  const middleBaseMarks = baseMarks.filter(
+                    (m: any) => !(m && m.type === "comment"),
+                  );
+                  const commentMark = {
+                    type: "comment",
+                    // The comment mark schema declares both commentId and
+                    // resolved; include resolved:false for completeness.
+                    attrs: { commentId: newCommentId, resolved: false },
+                  };
+                  const parts: any[] = [];
+                  if (before.length > 0) {
+                    parts.push({ ...n, text: before, marks: [...baseMarks] });
+                  }
+                  parts.push({
+                    ...n,
+                    text: middleText,
+                    marks: [...middleBaseMarks, commentMark],
+                  });
+                  if (after.length > 0) {
+                    parts.push({ ...n, text: after, marks: [...baseMarks] });
+                  }
+                  nodes.splice(i, 1, ...parts);
+                  return true;
+                }
+                if (Array.isArray(n.content)) {
+                  if (wrapInFirstMatch(n.content, depth + 1)) return true;
+                }
+              }
+              return false;
+            };
+
+            if (Array.isArray(doc.content) && wrapInFirstMatch(doc.content, 0)) {
+              anchored = true;
+              return doc;
+            }
+            // Selection text not found: do NOT fail (the comment already
+            // exists). Abort the write so nothing changes.
+            return null;
+          },
+        );
+      } catch (e) {
+        // The comment record already exists; an anchoring failure must not turn
+        // a successful create into an error. Report anchored:false instead.
+        if (process.env.DEBUG) {
+          console.error("Failed to anchor inline comment mark:", e);
+        }
+        anchored = false;
+      }
+      result.anchored = anchored;
+    }
+
+    return result;
   }
 
   async updateComment(commentId: string, content: string) {
@@ -653,40 +1151,38 @@ export class DocmostClient {
 
     const sinceDate = new Date(since);
 
-    // 1. Get all pages in the space
-    const allPages = await this.paginateAll<any>("/pages/recent", { spaceId });
-
-    // 2. If parentPageId specified, build the set of descendant page IDs (BFS)
-    let allowedPageIds: Set<string> | null = null;
+    // 1. Enumerate the FULL set of pages in scope by walking the sidebar-pages
+    // tree (a complete page index), NOT the bounded "/pages/recent" feed which
+    // caps at ~5000 recent items and silently misses comments on older pages.
+    //
+    // Subtree scope: when parentPageId is given, the scope is that page ITSELF
+    // plus every descendant (enumerateSpacePages walks its children). Otherwise
+    // the scope is the whole space (all roots and their descendants).
+    //
+    // NOTE: do NOT pre-filter by page.updatedAt — creating a comment does not
+    // bump it (verified on a live server), so such a filter silently misses
+    // comments on pages that were not otherwise edited. The complete tree walk
+    // already restricts the scope correctly, so no recent-feed allow-list is
+    // needed any more.
+    let pagesInScope: any[];
     if (parentPageId) {
-      allowedPageIds = new Set<string>();
-      const pageMap = new Map<string, any[]>();
-      for (const page of allPages) {
-        const pid = page.parentPageId || "__root__";
-        if (!pageMap.has(pid)) pageMap.set(pid, []);
-        pageMap.get(pid)!.push(page);
+      const subtree = await this.enumerateSpacePages(spaceId, parentPageId);
+      // Include the parent page node itself alongside its descendants. Fetch it
+      // so its title/id are available even though it is not returned by its own
+      // children listing.
+      let parentNode: any = { id: parentPageId };
+      try {
+        parentNode = await this.getPageRaw(parentPageId);
+      } catch (e: any) {
+        // Fall back to a minimal node if the parent can't be fetched; its
+        // comments are still attempted below (the fetch there is non-fatal).
       }
-      const queue = [parentPageId];
-      allowedPageIds.add(parentPageId);
-      while (queue.length > 0) {
-        const current = queue.shift()!;
-        const children = pageMap.get(current) || [];
-        for (const child of children) {
-          allowedPageIds.add(child.id);
-          queue.push(child.id);
-        }
-      }
+      pagesInScope = [parentNode, ...subtree];
+    } else {
+      pagesInScope = await this.enumerateSpacePages(spaceId);
     }
 
-    // 3. Keep pages in the requested scope. NOTE: do NOT pre-filter by
-    // page.updatedAt — creating a comment does not bump it (verified on a
-    // live server), so such a filter silently misses comments on pages
-    // that were not otherwise edited.
-    const pagesInScope = allPages.filter(
-      (page: any) => !allowedPageIds || allowedPageIds.has(page.id),
-    );
-
-    // 4. Fetch comments for each page, keep ones created after since
+    // 2. Fetch comments for each page, keep ones created after since
     const results: any[] = [];
     for (const page of pagesInScope) {
       try {
@@ -711,12 +1207,17 @@ export class DocmostClient {
       0,
     );
 
+    // enumerateSpacePages caps traversal at 10000 nodes; flag when that cap was
+    // hit so the caller knows the scan may be incomplete (some pages skipped).
+    const truncated = pagesInScope.length >= 10000;
+
     return {
       since,
       scope: parentPageId ? `subtree of ${parentPageId}` : `space ${spaceId}`,
       checkedPages: pagesInScope.length,
       pagesWithNewComments: results.length,
       totalNewComments,
+      truncated,
       comments: results,
     };
   }
@@ -785,14 +1286,43 @@ export class DocmostClient {
   async uploadImage(pageId: string, filePath: string) {
     await this.ensureAuthenticated();
 
+    // HOST-FS TRUST BOUNDARY: filePath comes from the MCP caller and points at
+    // the server host's local filesystem, so it must be validated BEFORE any
+    // bytes are read. Without these guards a caller could (a) read an arbitrary
+    // file via path traversal, (b) follow a symlink to a sensitive target, or
+    // (c) exhaust memory by reading a huge file. Order matters: validate the
+    // extension, then stat (regular-file + size cap), and only then read.
+
+    // (a) Extension allowlist first — cheap, and rejects non-images up front.
+    const mime = this.imageMimeFromPath(filePath);
+
+    // (b) Stat the path: it must be a regular file (rejects directories, FIFOs,
+    // devices, sockets) and stay under the size cap. statSync follows symlinks,
+    // so a symlink is only accepted when its TARGET is a regular file within
+    // the cap — the intended behaviour for a local image path.
+    const MAX_IMAGE_BYTES = 20 * 1024 * 1024; // 20 MiB
+    let stat;
+    try {
+      stat = statSync(filePath);
+    } catch (e: any) {
+      throw new Error(`Cannot stat image file at "${filePath}": ${e.message}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`Not a regular file: "${filePath}"`);
+    }
+    if (stat.size > MAX_IMAGE_BYTES) {
+      throw new Error(
+        `Image too large: ${stat.size} bytes exceeds the ${MAX_IMAGE_BYTES}-byte cap`,
+      );
+    }
+
+    // (c) Only now read the bytes.
     let fileBuffer: Buffer;
     try {
       fileBuffer = readFileSync(filePath);
     } catch (e: any) {
       throw new Error(`Cannot read image file at "${filePath}": ${e.message}`);
     }
-
-    const mime = this.imageMimeFromPath(filePath);
 
     // Build a FRESH FormData for every send attempt. A FormData body is a
     // single-use stream that is CONSUMED on the first send, so it cannot be
@@ -836,8 +1366,17 @@ export class DocmostClient {
           },
         });
       } else if (axios.isAxiosError(error)) {
+        // Keep the thrown message free of the raw response body (it may echo
+        // request data or server internals); surface only status/statusText.
+        // The full body is logged under DEBUG for diagnostics.
+        if (process.env.DEBUG) {
+          console.error(
+            "Image upload failed; response body:",
+            JSON.stringify(error.response?.data),
+          );
+        }
         throw new Error(
-          `Image upload failed: ${error.response?.status} ${error.response?.statusText} - ${JSON.stringify(error.response?.data)}`,
+          `Image upload failed: ${error.response?.status} ${error.response?.statusText}`,
         );
       } else {
         throw error;
@@ -985,99 +1524,115 @@ export class DocmostClient {
   ) {
     const collabToken = await this.getCollabTokenWithReauth();
 
-    // STEP 1: read-only live check. Scan the live document for any image node
-    // matching oldAttachmentId BEFORE uploading anything. A wrong/stale id would
-    // otherwise leak an un-deletable orphan attachment (Docmost exposes no API
-    // to delete a single content attachment) and then throw.
-    let matchFound = false;
-    const scan = (nodes: any[]) => {
-      for (const node of nodes) {
-        if (!node) continue;
-        if (
-          node.type === "image" &&
-          node.attrs &&
-          node.attrs.attachmentId === oldAttachmentId
-        ) {
-          matchFound = true;
+    // Hold ONE per-page lock for the WHOLE operation (scan -> upload -> write).
+    // Previously the scan and the write were two separate mutatePageContent
+    // calls, each acquiring + releasing the lock, with the upload happening in
+    // the UNLOCKED gap between them. A concurrent op could interleave there: it
+    // could remove the target image so the write pass matches nothing, leaving
+    // the freshly-uploaded attachment as an un-deletable orphan (Docmost has no
+    // API to delete a single content attachment). Acquiring the lock once and
+    // using the non-locking collab helper inside (the per-page mutex is NOT
+    // reentrant, so the self-locking mutatePageContent would deadlock here)
+    // closes that TOCTOU window. uploadImage hits /files/upload over plain HTTP
+    // and does not touch the page lock, so it is safe to call while held.
+    return withPageLock(pageId, async () => {
+      // STEP 1: read-only live check. Scan the live document for any image node
+      // matching oldAttachmentId BEFORE uploading anything, so a wrong/stale id
+      // throws without ever creating an orphan attachment.
+      let matchFound = false;
+      const scan = (nodes: any[]) => {
+        for (const node of nodes) {
+          if (!node) continue;
+          if (
+            node.type === "image" &&
+            node.attrs &&
+            node.attrs.attachmentId === oldAttachmentId
+          ) {
+            matchFound = true;
+          }
+          if (Array.isArray(node.content)) scan(node.content);
         }
-        if (Array.isArray(node.content)) scan(node.content);
-      }
-    };
-
-    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
-      matchFound = false; // reset per-transform (collab may retry the read).
-      const doc =
-        liveDoc && liveDoc.type === "doc"
-          ? liveDoc
-          : { type: "doc", content: [] };
-      if (Array.isArray(doc.content)) scan(doc.content);
-      return null; // read-only: never write on the check pass.
-    });
-
-    if (!matchFound) {
-      throw new Error(
-        `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
-      );
-    }
-
-    // STEP 2: a match exists — upload the new file as a FRESH attachment (new id,
-    // new clean URL) and repoint every matching node in a second mutate pass.
-    const up = await this.uploadImage(pageId, filePath);
-
-    let replaced = 0;
-
-    // Swap the source of one image node while preserving align/alt/title/geometry.
-    const repoint = (node: any) => {
-      node.attrs = {
-        ...node.attrs,
-        src: up.src,
-        attachmentId: up.attachmentId,
-        size: up.fileSize,
       };
-      if (opts.align) node.attrs.align = opts.align;
-      if (opts.alt !== undefined) node.attrs.alt = opts.alt;
-      replaced++;
-    };
 
-    // Recursively repoint every image node (incl. ones nested in callouts/tables).
-    const walk = (nodes: any[]) => {
-      for (const node of nodes) {
-        if (!node) continue;
-        if (
-          node.type === "image" &&
-          node.attrs &&
-          node.attrs.attachmentId === oldAttachmentId
-        ) {
-          repoint(node);
-        }
-        if (Array.isArray(node.content)) walk(node.content);
+      await this.mutateLiveContentUnlocked(pageId, collabToken, (liveDoc) => {
+        matchFound = false; // reset per-transform (collab may retry the read).
+        const doc =
+          liveDoc && liveDoc.type === "doc"
+            ? liveDoc
+            : { type: "doc", content: [] };
+        if (Array.isArray(doc.content)) scan(doc.content);
+        return null; // read-only: never write on the check pass.
+      });
+
+      if (!matchFound) {
+        throw new Error(
+          `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
+        );
       }
-    };
 
-    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
-      // Reset per-transform so collab retries recompute cleanly (no double-count).
-      replaced = 0;
-      const doc =
-        liveDoc && liveDoc.type === "doc" ? liveDoc : { type: "doc", content: [] };
-      if (!Array.isArray(doc.content)) doc.content = [];
-      walk(doc.content);
-      if (replaced === 0) return null; // no match -> skip the write entirely
-      return doc;
+      // STEP 2: a match exists — upload the new file as a FRESH attachment (new
+      // id, new clean URL) and repoint every matching node in a second pass.
+      // Still inside the SAME lock, so no other op can have changed the page
+      // since the scan.
+      const up = await this.uploadImage(pageId, filePath);
+
+      let replaced = 0;
+
+      // Swap the source of one image node, preserving align/alt/title/geometry.
+      const repoint = (node: any) => {
+        node.attrs = {
+          ...node.attrs,
+          src: up.src,
+          attachmentId: up.attachmentId,
+          size: up.fileSize,
+        };
+        if (opts.align) node.attrs.align = opts.align;
+        if (opts.alt !== undefined) node.attrs.alt = opts.alt;
+        replaced++;
+      };
+
+      // Recursively repoint every image node (incl. ones nested in callouts/tables).
+      const walk = (nodes: any[]) => {
+        for (const node of nodes) {
+          if (!node) continue;
+          if (
+            node.type === "image" &&
+            node.attrs &&
+            node.attrs.attachmentId === oldAttachmentId
+          ) {
+            repoint(node);
+          }
+          if (Array.isArray(node.content)) walk(node.content);
+        }
+      };
+
+      await this.mutateLiveContentUnlocked(pageId, collabToken, (liveDoc) => {
+        // Reset per-transform so collab retries recompute cleanly (no double-count).
+        replaced = 0;
+        const doc =
+          liveDoc && liveDoc.type === "doc"
+            ? liveDoc
+            : { type: "doc", content: [] };
+        if (!Array.isArray(doc.content)) doc.content = [];
+        walk(doc.content);
+        if (replaced === 0) return null; // no match -> skip the write entirely
+        return doc;
+      });
+
+      if (replaced === 0) {
+        throw new Error(
+          `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
+        );
+      }
+
+      return {
+        success: true,
+        pageId,
+        replaced,
+        oldAttachmentId,
+        newAttachmentId: up.attachmentId,
+        src: up.src,
+      };
     });
-
-    if (replaced === 0) {
-      throw new Error(
-        `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
-      );
-    }
-
-    return {
-      success: true,
-      pageId,
-      replaced,
-      oldAttachmentId,
-      newAttachmentId: up.attachmentId,
-      src: up.src,
-    };
   }
 }

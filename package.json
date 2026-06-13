@@ -10,7 +10,12 @@
     "build": "tsc",
     "start": "node build/index.js",
     "watch": "tsc --watch",
-    "inspector": "npx @modelcontextprotocol/inspector --config mcp_config.json"
+    "inspector": "npx @modelcontextprotocol/inspector --config mcp_config.json",
+    "pretest": "tsc",
+    "test": "node --test \"test/unit/*.test.mjs\" \"test/mock/*.test.mjs\"",
+    "test:unit": "node --test \"test/unit/*.test.mjs\"",
+    "test:mock": "node --test \"test/mock/*.test.mjs\"",
+    "test:e2e": "node test-e2e.mjs"
   },
   "keywords": [
     "mcp",
