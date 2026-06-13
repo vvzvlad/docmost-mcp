@@ -24,9 +24,13 @@ export async function getCollabToken(
       // Attach the HTTP status to the plain Error so callers (e.g.
       // getCollabTokenWithReauth) can still detect a 401/403 after the
       // original AxiosError has been wrapped away.
-      const err: any = new Error(
-        `Failed to get collab token: ${error.response?.status} ${error.response?.statusText} - ${JSON.stringify(error.response?.data)}`,
-      );
+      // Avoid leaking the full server response body by default; include only
+      // status + statusText. Append the body only when DEBUG is set.
+      let message = `Failed to get collab token: ${error.response?.status} ${error.response?.statusText}`;
+      if (process.env.DEBUG) {
+        message += ` - ${JSON.stringify(error.response?.data)}`;
+      }
+      const err: any = new Error(message);
       err.status = error.response?.status;
       throw err;
     }
@@ -66,10 +70,17 @@ export async function performLogin(
     const token = kv.slice(kv.indexOf("=") + 1);
     return token;
   } catch (error: any) {
-    console.error(
-      "Login failed:",
-      axios.isAxiosError(error) ? error.response?.data : error.message,
-    );
+    // Avoid leaking the full server response body by default; log only the
+    // HTTP status. Log the verbose body only when DEBUG is set.
+    if (axios.isAxiosError(error)) {
+      if (process.env.DEBUG) {
+        console.error("Login failed:", error.response?.data);
+      } else {
+        console.error("Login failed:", error.response?.status);
+      }
+    } else {
+      console.error("Login failed:", error.message);
+    }
     throw error;
   }
 }

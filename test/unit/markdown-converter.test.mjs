@@ -108,20 +108,24 @@ test("code block trailing newline trimmed", () => {
   );
 });
 
-test("textAlign value containing a double-quote/< is HTML-escaped in <div align=..>", () => {
+test("textAlign value: delimiting double-quote escaped (attribute-safe, idempotent; < > left literal/inert)", () => {
   const input = doc({
     type: "paragraph",
     attrs: { textAlign: 'right"><b' },
     content: [text("body")],
   });
 
+  // Attribute values escape only & and " so the value cannot break out of the
+  // quoted attribute. < and > are left literal: parse5/jsdom does NOT decode
+  // &lt;/&gt; inside attribute values, so escaping them would corrupt the value
+  // and accumulate on every round-trip. The literal < > are inert inside quotes.
   assert.equal(
     convertProseMirrorToMarkdown(input),
-    '<div align="right&quot;&gt;&lt;b">body</div>',
+    '<div align="right&quot;><b">body</div>',
   );
 });
 
-test("highlight color containing a double-quote/< is HTML-escaped in <mark style=..>", () => {
+test("highlight color: delimiting double-quote escaped (attribute-safe; < > inert, and import sanitizes the color)", () => {
   const input = doc(
     paragraph(
       text("hi", [{ type: "highlight", attrs: { color: 'red"><script' } }]),
@@ -130,7 +134,7 @@ test("highlight color containing a double-quote/< is HTML-escaped in <mark style
 
   assert.equal(
     convertProseMirrorToMarkdown(input),
-    '<mark style="background-color: red&quot;&gt;&lt;script">hi</mark>',
+    '<mark style="background-color: red&quot;><script">hi</mark>',
   );
 });
 

@@ -187,27 +187,46 @@ async function preprocessCallouts(markdown: string): Promise<string> {
  * wrapper is kept inside the `<li>` because TaskItem content allows paragraphs.
  */
 function bridgeTaskLists(html: string): string {
+  // Cheap early-out: if the markup contains no checkbox input at all there is
+  // nothing to bridge, so skip the expensive JSDOM parse entirely. This is the
+  // common case (most pages have no task lists).
+  if (!/type=["']?checkbox/i.test(html)) {
+    return html;
+  }
+  // Defensive cap (consistent with preprocessCallouts): skip the bridge for
+  // pathologically large inputs rather than running a second expensive JSDOM
+  // parse on a multi-megabyte payload. The markup is passed through verbatim.
+  if (html.length > MAX_CALLOUT_PREPROCESS_BYTES) {
+    return html;
+  }
   const dom = new JSDOM(html);
   const document = dom.window.document;
-  // Find the checkbox that belongs to THIS <li> directly: either a direct
-  // child <input type="checkbox"> or one inside the <li>'s direct <p> child
-  // (the shape marked emits: `<li><p><input type="checkbox"> text</p></li>`).
+  // Collect the checkbox(es) that belong to THIS <li> directly: either direct
+  // child <input type="checkbox"> elements or ones inside the <li>'s direct <p>
+  // child (the shape marked emits: `<li><p><input type="checkbox"> text</p></li>`).
   // Checkboxes nested deeper (e.g. inside a child <ul>/<ol>) are excluded so a
   // bullet <li> that merely contains a nested task sublist is not misdetected.
-  const directCheckbox = (li: Element): Element | null => {
+  // Raw inline HTML can put more than one checkbox in a single <li>; we gather
+  // ALL of them so none survive into the converted item.
+  const directCheckboxes = (li: Element): Element[] => {
+    const found: Element[] = [];
     for (const child of Array.from(li.children)) {
       if (
         child.tagName === "INPUT" &&
         child.getAttribute("type") === "checkbox"
       ) {
-        return child;
+        found.push(child);
+        continue;
       }
       if (child.tagName === "P") {
-        const inp = child.querySelector(":scope > input[type='checkbox']");
-        if (inp) return inp;
+        for (const inp of Array.from(
+          child.querySelectorAll(":scope > input[type='checkbox']"),
+        )) {
+          found.push(inp);
+        }
       }
     }
-    return null;
+    return found;
   };
   // Both <ul> and <ol> are candidates: an <ol> whose every direct <li> carries
   // its own checkbox is a numbered checklist that must also become a taskList.
@@ -219,9 +238,9 @@ function bridgeTaskLists(html: string): string {
       (child) => child.tagName === "LI",
     );
     if (items.length === 0) continue;
-    const inputs = items.map((li) => directCheckbox(li));
-    // Convert only when every direct <li> carries its OWN checkbox input.
-    if (!inputs.every((input) => input != null)) continue;
+    const itemCheckboxes = items.map((li) => directCheckboxes(li));
+    // Convert only when every direct <li> carries at least one OWN checkbox.
+    if (!itemCheckboxes.every((boxes) => boxes.length > 0)) continue;
 
     // A numbered checklist arrives as an <ol>. We must NOT leave the tag as
     // <ol> while tagging it data-type="taskList": generateJSON would then match
@@ -246,13 +265,20 @@ function bridgeTaskLists(html: string): string {
 
     target.setAttribute("data-type", "taskList");
     items.forEach((li, index) => {
-      const input = inputs[index];
+      const boxes = itemCheckboxes[index];
+      // The first checkbox determines the checked state (matches the previous
+      // single-checkbox behaviour); any extras only need removing.
+      const input = boxes[0] ?? null;
       li.setAttribute("data-type", "taskItem");
       const checked =
         input != null &&
         (input.hasAttribute("checked") || (input as any).checked);
       li.setAttribute("data-checked", checked ? "true" : "false");
-      input?.remove();
+      // Remove ALL direct checkbox inputs so none survive into the content
+      // (a raw-inline-HTML <li> may carry more than one).
+      for (const box of boxes) {
+        box.remove();
+      }
     });
   }
   return document.body.innerHTML;

@@ -109,7 +109,7 @@ server.registerTool(
       "LOSSY (block ids, exact table/callout structure are approximated); for a " +
       "lossless representation use get_page_json.",
     inputSchema: {
-      pageId: z.string(),
+      pageId: z.string().min(1),
     },
   },
   async ({ pageId }) => {
@@ -128,7 +128,7 @@ server.registerTool(
       "slugId used in URLs. Use together with update_page_json for precise " +
       "structural edits, or edit_page_text for simple text fixes.",
     inputSchema: {
-      pageId: z.string(),
+      pageId: z.string().min(1),
     },
   },
   async ({ pageId }) => {
@@ -372,7 +372,7 @@ server.registerTool(
       "Make a page publicly accessible (idempotent) and return its public " +
       "URL. The URL format is <app>/share/<key>/p/<slugId>.",
     inputSchema: {
-      pageId: z.string().describe("ID of the page to share"),
+      pageId: z.string().min(1).describe("ID of the page to share"),
       searchIndexing: z
         .boolean()
         .optional()
@@ -391,7 +391,7 @@ server.registerTool(
   {
     description: "Remove the public share of a page (revokes the public URL).",
     inputSchema: {
-      pageId: z.string().describe("ID of the page to unshare"),
+      pageId: z.string().min(1).describe("ID of the page to unshare"),
     },
   },
   async ({ pageId }) => {
@@ -418,7 +418,7 @@ server.registerTool(
   "move_page",
   {
     description:
-      "Move a page to a new parent (nesting) or root. Essential for organizing pages created via 'import_page'.",
+      "Move a page to a new parent (nesting) or root. Essential for organizing pages created via 'create_page'.",
     inputSchema: {
       pageId: z.string().min(1),
       parentPageId: z
@@ -453,10 +453,11 @@ server.registerTool(
       position,
     );
 
-    // Surface API failures conservatively: the live /pages/move success shape is
-    // exactly { success: true, status: 200 }, so only treat an explicit
-    // success === false as a failure (avoid keying off a generic error field).
-    if (result && typeof result === "object" && result.success === false) {
+    // Require POSITIVE confirmation: the live /pages/move success shape is
+    // exactly { success: true, status: 200 }. An empty body, a 204, or any odd
+    // shape lacking success === true must NOT be reported as a successful move,
+    // so we surface the raw API result instead of declaring success.
+    if (!(result && typeof result === "object" && result.success === true)) {
       throw new Error(
         `Failed to move page ${pageId}: ${JSON.stringify(result)}`,
       );
@@ -475,7 +476,7 @@ server.registerTool(
   {
     description: "Delete a single page by ID.",
     inputSchema: {
-      pageId: z.string(),
+      pageId: z.string().min(1),
     },
   },
   async ({ pageId }) => {
@@ -494,7 +495,7 @@ server.registerTool(
   {
     description: "Delete multiple pages at once. Useful for cleanup.",
     inputSchema: {
-      pageIds: z.array(z.string()),
+      pageIds: z.array(z.string().min(1)).min(1),
     },
   },
   async ({ pageIds }) => {
@@ -527,7 +528,7 @@ server.registerTool(
   {
     description: "Get a single comment by ID with content as Markdown.",
     inputSchema: {
-      commentId: z.string().describe("ID of the comment"),
+      commentId: z.string().min(1).describe("ID of the comment"),
     },
   },
   async ({ commentId }) => {
@@ -545,7 +546,7 @@ server.registerTool(
       "automatically converted to the required format.",
     inputSchema: {
       pageId: z.string().describe("ID of the page to comment on"),
-      content: z.string().describe("Comment content in Markdown format"),
+      content: z.string().min(1).describe("Comment content in Markdown format"),
       type: z
         .enum(["page", "inline"])
         .optional()
@@ -586,8 +587,11 @@ server.registerTool(
       "Update an existing comment's content. Only the comment creator can " +
       "update it. Content is provided as Markdown.",
     inputSchema: {
-      commentId: z.string().describe("ID of the comment to update"),
-      content: z.string().describe("New comment content in Markdown format"),
+      commentId: z.string().min(1).describe("ID of the comment to update"),
+      content: z
+        .string()
+        .min(1)
+        .describe("New comment content in Markdown format"),
     },
   },
   async ({ commentId, content }) => {
@@ -603,7 +607,7 @@ server.registerTool(
     description:
       "Delete a comment. Only the comment creator or space admin can delete it.",
     inputSchema: {
-      commentId: z.string().describe("ID of the comment to delete"),
+      commentId: z.string().min(1).describe("ID of the comment to delete"),
     },
   },
   async ({ commentId }) => {
@@ -631,6 +635,7 @@ server.registerTool(
       spaceId: z.string().describe("Space ID to check for new comments"),
       since: z
         .string()
+        .min(1)
         .describe(
           "ISO 8601 timestamp — only return comments created after this time (e.g. '2026-03-10T00:00:00Z')",
         ),
@@ -644,6 +649,14 @@ server.registerTool(
     },
   },
   async ({ spaceId, since, parentPageId }) => {
+    // Reject an unparseable timestamp up front: otherwise the comparison
+    // against NaN silently treats every comment as "not new" and the tool
+    // returns zero results without signalling the bad input.
+    if (Number.isNaN(Date.parse(since))) {
+      throw new Error(
+        `Invalid 'since' timestamp: ${JSON.stringify(since)} — expected an ISO 8601 date (e.g. '2026-03-10T00:00:00Z')`,
+      );
+    }
     const result = await docmostClient.checkNewComments(
       spaceId,
       since,
@@ -657,14 +670,24 @@ server.registerTool(
 server.registerTool(
   "search",
   {
-    description: "Search for pages and content.",
+    description:
+      "Search for pages and content. Results are bounded by `limit` " +
+      "(default applied by the client, max 100).",
     inputSchema: {
-      query: z.string().describe("Search query"),
-      spaceId: z.string().optional().describe("Optional space ID to filter by"),
+      query: z.string().min(1).describe("Search query"),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe("Max results to return (max 100)"),
     },
   },
-  async ({ query, spaceId }) => {
-    const result = await docmostClient.search(query, spaceId);
+  async ({ query, limit }) => {
+    // The tool exposes no spaceId filter, so pass undefined for the client's
+    // optional spaceId parameter and forward limit into its correct slot.
+    const result = await docmostClient.search(query, undefined, limit);
     return jsonContent(result);
   },
 );
@@ -672,13 +695,15 @@ server.registerTool(
 async function run() {
   // Global safety nets so a stray rejection/exception cannot silently kill
   // the stdio server. Per-tool errors still flow through the SDK and are not
-  // affected by these handlers.
+  // affected by these handlers; these only catch errors raised OUTSIDE a tool
+  // call (e.g. a transient ws/collab socket "error" event). Such errors must
+  // NOT tear down the whole stdio server, so we log only and keep running.
+  // Genuine startup failures are still fatal via run().catch(...) below.
   process.on("unhandledRejection", (reason) => {
     console.error("Unhandled promise rejection:", reason);
   });
   process.on("uncaughtException", (error) => {
     console.error("Uncaught exception:", error);
-    process.exit(1);
   });
 
   const transport = new StdioServerTransport();

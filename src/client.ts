@@ -45,6 +45,10 @@ export class DocmostClient {
     this.password = password;
     this.client = axios.create({
       baseURL,
+      // Default request timeout so a hung connection cannot wedge a per-page
+      // lock or block the server indefinitely. Multipart uploads override this
+      // with a longer per-request timeout.
+      timeout: 30000,
       headers: {
         "Content-Type": "application/json",
       },
@@ -360,6 +364,16 @@ export class DocmostClient {
       page++;
     }
 
+    // If the loop stopped because it hit the MAX_PAGES ceiling while the server
+    // still reported more results (hasNextPage true and the last page was
+    // full), the result set is truncated — warn so the caller is not silently
+    // handed an incomplete list.
+    if (hasNextPage && page > MAX_PAGES) {
+      console.warn(
+        `paginateAll: results from "${endpoint}" truncated at the ${MAX_PAGES}-page cap; more pages exist on the server`,
+      );
+    }
+
     return allItems;
   }
 
@@ -587,8 +601,18 @@ export class DocmostClient {
       // Call buildForm() ONCE per attempt and reuse the instance for both
       // getHeaders() and the body so the Content-Type boundary matches the body.
       const form = buildForm();
+      // Read the Authorization header from this.client's defaults (set by
+      // login(), only ever deleted — never set to null) instead of building
+      // `Bearer ${this.token}`: a concurrent JSON 401 can null this.token
+      // mid-flight, which would otherwise produce a literal "Bearer null".
+      // ensureAuthenticated() above guarantees login() ran, so the default
+      // header exists here.
       response = await axios.post(importUrl, form, {
-        headers: { ...form.getHeaders(), Authorization: `Bearer ${this.token}` },
+        headers: {
+          ...form.getHeaders(),
+          Authorization: this.client.defaults.headers.common["Authorization"],
+        },
+        timeout: 60000,
       });
     } catch (error) {
       // On an expired-token auth error, re-login and retry exactly once with a
@@ -602,8 +626,10 @@ export class DocmostClient {
         response = await axios.post(importUrl, form2, {
           headers: {
             ...form2.getHeaders(),
-            Authorization: `Bearer ${this.token}`,
+            Authorization:
+              this.client.defaults.headers.common["Authorization"],
           },
+          timeout: 60000,
         });
       } else {
         throw error;
@@ -767,6 +793,58 @@ export class DocmostClient {
     }
   }
 
+  /**
+   * Recursively validate the STRUCTURE of a ProseMirror node (reuses the
+   * recursion shape of validateDocUrls). Every node must be an object with a
+   * string `type`; when present, `content` must be an array, `marks` must be
+   * an array of objects each with a string `type`, and a text node's `text`
+   * must be a string. Throws a clear "invalid ProseMirror document" error on
+   * the first violation. A max-depth guard turns an over-deep document into a
+   * clean error instead of a RangeError stack overflow.
+   */
+  private validateDocStructure(node: any, depth: number = 0): void {
+    const MAX_DEPTH = 200;
+    if (depth > MAX_DEPTH) {
+      throw new Error(
+        `invalid ProseMirror document: nesting exceeds the maximum depth of ${MAX_DEPTH}`,
+      );
+    }
+    if (!node || typeof node !== "object" || typeof node.type !== "string") {
+      throw new Error(
+        "invalid ProseMirror document: every node must be an object with a string `type`",
+      );
+    }
+    if ("text" in node && node.type === "text" && typeof node.text !== "string") {
+      throw new Error(
+        "invalid ProseMirror document: a text node must have a string `text`",
+      );
+    }
+    if (node.marks !== undefined) {
+      if (!Array.isArray(node.marks)) {
+        throw new Error(
+          "invalid ProseMirror document: `marks` must be an array",
+        );
+      }
+      for (const mark of node.marks) {
+        if (!mark || typeof mark !== "object" || typeof mark.type !== "string") {
+          throw new Error(
+            "invalid ProseMirror document: every mark must be an object with a string `type`",
+          );
+        }
+      }
+    }
+    if (node.content !== undefined) {
+      if (!Array.isArray(node.content)) {
+        throw new Error(
+          "invalid ProseMirror document: `content` must be an array when present",
+        );
+      }
+      for (const child of node.content) {
+        this.validateDocStructure(child, depth + 1);
+      }
+    }
+  }
+
   /** Replace page content with a raw ProseMirror JSON document (lossless). */
   async updatePageJson(pageId: string, doc: any, title?: string) {
     await this.ensureAuthenticated();
@@ -778,17 +856,19 @@ export class DocmostClient {
       !doc ||
       typeof doc !== "object" ||
       doc.type !== "doc" ||
-      !Array.isArray(doc.content) ||
-      !doc.content.every(
-        (n: any) =>
-          n && typeof n === "object" && typeof n.type === "string",
-      )
+      !Array.isArray(doc.content)
     ) {
       throw new Error(
         'content must be a ProseMirror document ({"type":"doc","content":[...]}) ' +
           "where content is an array of nodes each having a string `type`",
       );
     }
+
+    // Recurse the WHOLE document so a malformed nested node (e.g. a node with a
+    // non-string type, a non-array content/marks, or a text node missing its
+    // string text) is rejected up front rather than silently corrupting the
+    // page on overwrite.
+    this.validateDocStructure(doc);
 
     // Sanitize URLs before writing. This closes the JSON-path bypass: unlike
     // the markdown link path (which TipTap sanitizes), raw JSON could otherwise
@@ -887,12 +967,16 @@ export class DocmostClient {
     return { success: true, removedShareId: share.shareId, pageId };
   }
 
-  async search(query: string, spaceId?: string) {
+  async search(query: string, spaceId?: string, limit?: number) {
     await this.ensureAuthenticated();
-    const response = await this.client.post("/search", {
-      query,
-      spaceId,
-    });
+    const payload: Record<string, any> = { query, spaceId };
+    // Clamp an optional caller-supplied limit into a sane 1..100 range before
+    // forwarding it to the server; omit it entirely when not provided so the
+    // server applies its own default.
+    if (limit !== undefined) {
+      payload.limit = Math.max(1, Math.min(100, limit));
+    }
+    const response = await this.client.post("/search", payload);
 
     // Normalize both response shapes: bare array and paginated { items: [...] }
     const data = response.data?.data;
@@ -1151,6 +1235,15 @@ export class DocmostClient {
 
     const sinceDate = new Date(since);
 
+    // Reject an unparseable `since`: comparing against an Invalid Date silently
+    // yields zero new comments (every `>` against NaN is false), which would
+    // mask a malformed input as "nothing new" instead of erroring.
+    if (Number.isNaN(sinceDate.getTime())) {
+      throw new Error(
+        `checkNewComments: invalid "since" date "${since}"; expected an ISO-8601 timestamp`,
+      );
+    }
+
     // 1. Enumerate the FULL set of pages in scope by walking the sidebar-pages
     // tree (a complete page index), NOT the bounded "/pages/recent" feed which
     // caps at ~5000 recent items and silently misses comments on older pages.
@@ -1257,7 +1350,7 @@ export class DocmostClient {
 
   /** Build a Docmost ProseMirror image node from an uploaded attachment. */
   private buildImageNode(
-    att: { id: string; fileName: string; fileSize: number },
+    att: { id: string; fileName: string; fileSize?: number },
     align?: "left" | "center" | "right",
     alt?: string,
   ): any {
@@ -1270,7 +1363,10 @@ export class DocmostClient {
       attrs: {
         src,
         attachmentId: att.id,
-        size: att.fileSize,
+        // Default to null when the server omits fileSize so the attr is never
+        // undefined (undefined would be dropped on serialization / break the
+        // ProseMirror image schema which expects size present).
+        size: att.fileSize ?? null,
         align: align || "center",
         width: null,
       },
@@ -1347,8 +1443,19 @@ export class DocmostClient {
       // Call buildForm() ONCE per attempt and reuse the instance for both
       // getHeaders() and the body so the Content-Type boundary matches the body.
       const form = buildForm();
+      // Read the Authorization header from this.client's defaults (set by
+      // login(), only ever deleted — never set to null) instead of building
+      // `Bearer ${this.token}`: a concurrent JSON 401 can null this.token
+      // mid-flight, which would otherwise produce a literal "Bearer null".
+      // ensureAuthenticated() above guarantees login() ran, so the default
+      // header exists here. A 60s timeout keeps a hung upload from wedging the
+      // per-page lock (replaceImage holds withPageLock across this call).
       response = await axios.post(url, form, {
-        headers: { ...form.getHeaders(), Authorization: `Bearer ${this.token}` },
+        headers: {
+          ...form.getHeaders(),
+          Authorization: this.client.defaults.headers.common["Authorization"],
+        },
+        timeout: 60000,
       });
     } catch (error) {
       // On an expired-token auth error, re-login and retry exactly once with a
@@ -1362,8 +1469,10 @@ export class DocmostClient {
         response = await axios.post(url, form2, {
           headers: {
             ...form2.getHeaders(),
-            Authorization: `Bearer ${this.token}`,
+            Authorization:
+              this.client.defaults.headers.common["Authorization"],
           },
+          timeout: 60000,
         });
       } else if (axios.isAxiosError(error)) {
         // Keep the thrown message free of the raw response body (it may echo
@@ -1390,12 +1499,18 @@ export class DocmostClient {
       );
     }
 
+    // Some Docmost versions omit fileSize from the upload response. Fall back
+    // to the local stat size (the bytes we just uploaded) so callers never get
+    // an undefined size.
+    const localSize = stat.size;
+    const resolvedSize = att.fileSize ?? localSize;
+
     return {
       attachmentId: att.id,
       fileName: att.fileName,
-      fileSize: att.fileSize,
+      fileSize: resolvedSize,
       src: `/api/files/${att.id}/${att.fileName}`,
-      imageNode: this.buildImageNode(att),
+      imageNode: this.buildImageNode({ ...att, fileSize: resolvedSize }),
     };
   }
 
@@ -1462,6 +1577,26 @@ export class DocmostClient {
         const idx = doc.content.findIndex((b: any) =>
           blockText(b).includes(opts.replaceText!),
         );
+        // Data-loss guard: replaceText swaps the WHOLE top-level block, so if
+        // the fragment only appears nested inside a container (table, callout,
+        // list, blockquote) the entire structure would be destroyed. Refuse
+        // when the matched block is a container rather than a leaf
+        // paragraph/heading and point the caller at a safer tool.
+        const CONTAINER_TYPES = new Set([
+          "table",
+          "callout",
+          "bulletList",
+          "orderedList",
+          "taskList",
+          "blockquote",
+        ]);
+        const matchedBlock = doc.content[idx];
+        if (matchedBlock && CONTAINER_TYPES.has(matchedBlock.type)) {
+          throw new Error(
+            `replaceText matched a ${matchedBlock.type} container block; replacing it would destroy the whole structure. ` +
+              `Use afterText to insert near it, or update_page_json for surgical edits.`,
+          );
+        }
         doc.content.splice(idx, 1, node);
         placement = "replaced";
       } else if (opts.afterText) {
@@ -1584,7 +1719,9 @@ export class DocmostClient {
           ...node.attrs,
           src: up.src,
           attachmentId: up.attachmentId,
-          size: up.fileSize,
+          // Default to null when fileSize is unknown so the attr is never
+          // undefined.
+          size: up.fileSize ?? null,
         };
         if (opts.align) node.attrs.align = opts.align;
         if (opts.alt !== undefined) node.attrs.alt = opts.alt;
@@ -1620,9 +1757,24 @@ export class DocmostClient {
       });
 
       if (replaced === 0) {
-        throw new Error(
-          `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
-        );
+        // The pass-1 SCAN found the target (matchFound was true) and we already
+        // uploaded the new attachment, but pass-2 matched nothing — a concurrent
+        // editor must have removed the node between the two passes. Do NOT throw
+        // here (that would leak the just-uploaded attachment AND report failure);
+        // instead report success with the upload flagged as an unreferenced
+        // orphan so the caller knows. (The early throw above still covers the
+        // case where pass-1 finds nothing, before any upload happens.)
+        return {
+          success: true,
+          replaced: 0,
+          pageId,
+          oldAttachmentId,
+          newAttachmentId: up.attachmentId,
+          src: up.src,
+          orphanedAttachmentId: up.attachmentId,
+          warning:
+            "target image was removed concurrently; uploaded attachment is unreferenced",
+        };
       }
 
       return {

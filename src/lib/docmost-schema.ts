@@ -14,7 +14,7 @@ import TaskItem from "@tiptap/extension-task-item";
 import Highlight from "@tiptap/extension-highlight";
 import Subscript from "@tiptap/extension-subscript";
 import Superscript from "@tiptap/extension-superscript";
-import { Node, Extension, Mark } from "@tiptap/core";
+import { Node, Extension, Mark, getStyleProperty } from "@tiptap/core";
 
 /** Allowed Docmost callout types; anything else falls back to "info". */
 const CALLOUT_TYPES = ["info", "warning", "danger", "success"];
@@ -22,6 +22,32 @@ export const clampCalloutType = (value: string | null | undefined): string =>
   value && CALLOUT_TYPES.includes(value.toLowerCase())
     ? value.toLowerCase()
     : "info";
+
+/**
+ * Allowlist guard for CSS color values imported from HTML.
+ *
+ * Docmost interpolates stored mark colors straight into an inline style
+ * attribute (e.g. style="background-color: ${color}" / "color: ${color}").
+ * An unsanitized value such as `red; --x: url(...)` or `red"><script>` would
+ * let a crafted document break out of the style attribute. We therefore only
+ * accept a narrow, well-formed subset of CSS <color> syntax and reject (-> null)
+ * anything else.
+ *
+ * Accepted forms:
+ *   - named colors:           letters only, e.g. "red", "rebeccapurple"
+ *   - hex:                    #rgb, #rgba, #rrggbb, #rrggbbaa
+ *   - functional notation:    rgb()/rgba()/hsl()/hsla() containing only
+ *                             digits, %, ., commas, spaces and slashes
+ */
+const SAFE_COLOR_RE =
+  /^(?:[a-zA-Z]+|#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|(?:rgb|rgba|hsl|hsla)\([0-9.,%/\s]+\))$/;
+export const sanitizeCssColor = (
+  value: string | null | undefined,
+): string | null => {
+  if (typeof value !== "string") return null;
+  const color = value.trim();
+  return color && SAFE_COLOR_RE.test(color) ? color : null;
+};
 
 /** Docmost callout (info/warning/danger/success banner). */
 const Callout = Node.create({
@@ -198,6 +224,52 @@ const Comment = Mark.create({
   },
   renderHTML({ HTMLAttributes }) {
     return ["span", { class: "comment-mark", ...HTMLAttributes }, 0];
+  },
+});
+
+/**
+ * Text color mark. The markdown-converter emits colored text as
+ * <span style="color: ...">, but with no mark parsing it back the color was
+ * silently dropped on import. This mirrors TipTap's @tiptap/extension-text-style
+ * `textStyle` mark (the name Docmost expects) and carries a single `color`
+ * attribute. The parsed color is passed through the allowlist guard so a crafted
+ * style cannot break out of the attribute when Docmost re-renders it.
+ */
+const TextStyle = Mark.create({
+  name: "textStyle",
+  addAttributes() {
+    return {
+      color: {
+        default: null,
+        parseHTML: (el: HTMLElement) =>
+          sanitizeCssColor(
+            el.style.color || el.getAttribute("data-color"),
+          ),
+        renderHTML: (attrs: Record<string, any>) => {
+          const color = sanitizeCssColor(attrs.color);
+          return color ? { style: `color: ${color}` } : {};
+        },
+      },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: "span",
+        // Only claim a plain colored span. Do NOT match spans that are already a
+        // comment mark (data-comment-id) or a mention node (data-type=mention),
+        // otherwise importing such HTML would silently drop the comment/mention.
+        getAttrs: (el: HTMLElement) =>
+          el.style.color &&
+          !el.getAttribute("data-comment-id") &&
+          el.getAttribute("data-type") !== "mention"
+            ? {}
+            : false,
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["span", HTMLAttributes, 0];
   },
 });
 
@@ -939,9 +1011,32 @@ export const docmostExtensions = [
   Image.configure({ inline: false }),
   TaskList,
   TaskItem.configure({ nested: true }),
-  Highlight.configure({ multicolor: true }),
+  // Highlight stores its color unescaped and Docmost interpolates it into
+  // style="background-color: ${color}". Wrap the color attribute's parseHTML
+  // with the same allowlist guard used by textStyle so a crafted import color
+  // cannot break out of the style attribute. Multicolor behavior is preserved.
+  Highlight.extend({
+    addAttributes() {
+      const parent = this.parent?.() ?? {};
+      return {
+        ...parent,
+        color: {
+          ...(parent as Record<string, any>).color,
+          parseHTML: (el: HTMLElement) =>
+            sanitizeCssColor(
+              el.getAttribute("data-color") ||
+                getStyleProperty(el, "background-color") ||
+                el.style.backgroundColor,
+            ),
+        },
+      };
+    },
+  }).configure({ multicolor: true }),
   Subscript,
   Superscript,
+  // StarterKit does not provide a textStyle mark, so register ours; without it
+  // generateJSON drops <span style="color: ...">, defeating the color import.
+  TextStyle,
   Comment,
   Callout,
   Table,
