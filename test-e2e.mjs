@@ -3,6 +3,10 @@
 // Usage: DOCMOST_API_URL=... DOCMOST_EMAIL=... DOCMOST_PASSWORD=... node test-e2e.mjs
 import { DocmostClient } from "./build/client.js";
 import axios from "axios";
+import { writeFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 
 const API = process.env.DOCMOST_API_URL;
 if (!API || !process.env.DOCMOST_EMAIL || !process.env.DOCMOST_PASSWORD) {
@@ -16,6 +20,45 @@ let failed = 0;
 const check = (name, cond, extra = "") => {
   console.log(`${cond ? "OK  " : "FAIL"} ${name}${extra ? " — " + extra : ""}`);
   if (!cond) failed++;
+};
+
+// Minimal solid-color PNG encoder using Node built-ins only (no dependencies).
+// Returns a valid PNG buffer for a 1x1 image of the given RGB color.
+const crc32 = (buf) => {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+};
+const pngChunk = (type, data) => {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crc]);
+};
+const makePng = (r, g, b) => {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0); // width
+  ihdr.writeUInt32BE(1, 4); // height
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // color type: truecolor RGB
+  ihdr[10] = 0; // compression
+  ihdr[11] = 0; // filter
+  ihdr[12] = 0; // interlace
+  // One scanline: filter byte 0 followed by one RGB pixel.
+  const raw = Buffer.from([0, r, g, b]);
+  const idat = deflateSync(raw);
+  return Buffer.concat([
+    sig,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
 };
 
 const MD = `:::info
@@ -105,6 +148,76 @@ async function main() {
     const lastNode = pj4.content.content[pj4.content.content.length - 1];
     check("update_page_json: paragraph appended", JSON.stringify(pj4.content).includes("добавленный через update_page_json"));
     check("update_page_json: custom node id preserved", lastNode.attrs?.id === "testidjsonpush", lastNode.attrs?.id);
+
+    // 6b. images: upload / insert / replace (clean src, fresh attachment on replace)
+    const pngA = join(tmpdir(), `mcp-e2e-img-a-${Date.now()}.png`);
+    const pngB = join(tmpdir(), `mcp-e2e-img-b-${Date.now()}.png`);
+    writeFileSync(pngA, makePng(255, 0, 0)); // red
+    writeFileSync(pngB, makePng(0, 0, 255)); // blue (a DIFFERENT valid PNG)
+    try {
+      // Independent login to fetch file bytes with the same cookie the editor uses.
+      const login = await axios.post(
+        `${API}/auth/login`,
+        { email: process.env.DOCMOST_EMAIL, password: process.env.DOCMOST_PASSWORD },
+        { validateStatus: () => true },
+      );
+      const token = (login.headers["set-cookie"] || [])
+        .find((c) => c.startsWith("authToken="))
+        ?.split(";")[0]
+        .split("=")[1];
+      const fetchFile = (src) =>
+        axios.get(`${APP}${src}`, {
+          headers: { Cookie: `authToken=${token}` },
+          responseType: "arraybuffer",
+          validateStatus: () => true,
+        });
+
+      // insert_image: append the first PNG, src must be clean (no ?v=) and fetchable.
+      const ins = await client.insertImage(pageId, pngA);
+      check("insert_image: src has no ?v= cache-buster", !ins.src.includes("?v="), ins.src);
+      const fileA = await fetchFile(ins.src);
+      check("insert_image: file fetch returns 200", fileA.status === 200, `status=${fileA.status}`);
+      check(
+        "insert_image: content-type is image/*",
+        String(fileA.headers["content-type"] || "").startsWith("image/"),
+        String(fileA.headers["content-type"]),
+      );
+
+      await new Promise((r) => setTimeout(r, 16000));
+      const pjImg = await client.getPageJson(pageId);
+      const findImage = (nodes, id) => {
+        for (const n of nodes || []) {
+          if (n.type === "image" && (!id || n.attrs?.attachmentId === id)) return n;
+          const found = findImage(n.content, id);
+          if (found) return found;
+        }
+        return null;
+      };
+      const imgNode = findImage(pjImg.content.content);
+      const oldAttachmentId = imgNode?.attrs?.attachmentId;
+      check("insert_image: image node present after persist", !!oldAttachmentId, oldAttachmentId);
+
+      // replace_image: must create a NEW attachment with a clean, fetchable URL.
+      // The 200 fetch is the assertion that catches the in-place-overwrite HTTP 500 regression.
+      const rep = await client.replaceImage(pageId, oldAttachmentId, pngB);
+      check("replace_image: new attachment id differs from old", rep.newAttachmentId !== oldAttachmentId, `${oldAttachmentId} -> ${rep.newAttachmentId}`);
+      check("replace_image: src has no ?v= cache-buster", !rep.src.includes("?v="), rep.src);
+      const fileB = await fetchFile(rep.src);
+      check("replace_image: new file fetch returns 200", fileB.status === 200, `status=${fileB.status}`);
+      check(
+        "replace_image: new content-type is image/*",
+        String(fileB.headers["content-type"] || "").startsWith("image/"),
+        String(fileB.headers["content-type"]),
+      );
+
+      await new Promise((r) => setTimeout(r, 16000));
+      const pjImg2 = await client.getPageJson(pageId);
+      check("replace_image: page has new attachment id", !!findImage(pjImg2.content.content, rep.newAttachmentId), rep.newAttachmentId);
+      check("replace_image: old attachment id repointed away", !findImage(pjImg2.content.content, oldAttachmentId), oldAttachmentId);
+    } finally {
+      try { unlinkSync(pngA); } catch {}
+      try { unlinkSync(pngB); } catch {}
+    }
 
     // 7. shares: create (idempotent), public access, list, unshare
     const share = await client.sharePage(pageId);

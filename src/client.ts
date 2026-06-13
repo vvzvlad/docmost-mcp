@@ -2,7 +2,6 @@ import FormData from "form-data";
 import axios, { AxiosInstance } from "axios";
 import { readFileSync } from "fs";
 import { basename, extname } from "path";
-import { createHash } from "crypto";
 import {
   filterWorkspace,
   filterSpace,
@@ -635,13 +634,11 @@ export class DocmostClient {
     att: { id: string; fileName: string; fileSize: number },
     align?: "left" | "center" | "right",
     alt?: string,
-    ver?: string,
   ): any {
-    // Append a content-version query param so a changed image always yields a
-    // changed URL and HTTP caches cannot serve stale bytes.
-    const src = ver
-      ? `/api/files/${att.id}/${att.fileName}?v=${ver}`
-      : `/api/files/${att.id}/${att.fileName}`;
+    // Clean file URL, matching Docmost's native behaviour. No cache-busting
+    // query: the server serves the bare URL correctly, and replacement creates
+    // a new attachment id (a new URL) which busts caches naturally.
+    const src = `/api/files/${att.id}/${att.fileName}`;
     const node: any = {
       type: "image",
       attrs: {
@@ -660,7 +657,7 @@ export class DocmostClient {
    * Upload a local image file as an attachment of a page and return the
    * attachment metadata plus a ready-to-insert ProseMirror image node.
    */
-  async uploadImage(pageId: string, filePath: string, attachmentId?: string) {
+  async uploadImage(pageId: string, filePath: string) {
     await this.ensureAuthenticated();
 
     let fileBuffer: Buffer;
@@ -672,16 +669,11 @@ export class DocmostClient {
 
     const mime = this.imageMimeFromPath(filePath);
 
-    // Content-version derived from the file bytes; used as a cache-busting
-    // query param so overwriting/replacing an image always changes its URL.
-    const ver = createHash("sha1").update(fileBuffer).digest("hex").slice(0, 8);
-
     // Field order matters: the server reads text fields from the multipart
-    // stream only if they precede the file part. attachmentId is sent ONLY to
-    // overwrite an existing attachment; when omitted the server generates the id.
+    // stream only if they precede the file part. The server always generates a
+    // fresh attachment id for the upload.
     const form = new FormData();
     form.append("pageId", pageId);
-    if (attachmentId) form.append("attachmentId", attachmentId);
     form.append("file", fileBuffer, {
       filename: basename(filePath),
       contentType: mime,
@@ -717,8 +709,8 @@ export class DocmostClient {
       attachmentId: att.id,
       fileName: att.fileName,
       fileSize: att.fileSize,
-      src: `/api/files/${att.id}/${att.fileName}?v=${ver}`,
-      imageNode: this.buildImageNode(att, undefined, undefined, ver),
+      src: `/api/files/${att.id}/${att.fileName}`,
+      imageNode: this.buildImageNode(att),
     };
   }
 
@@ -740,8 +732,8 @@ export class DocmostClient {
     } = {},
   ) {
     const up = await this.uploadImage(pageId, filePath);
-    // Reuse the already-versioned node from uploadImage (its src carries the
-    // cache-busting ?v=...), then apply align/alt onto a shallow attrs copy.
+    // Reuse the node from uploadImage (clean /api/files/<id>/<file> src), then
+    // apply align/alt onto a shallow attrs copy.
     const node: any = { ...up.imageNode, attrs: { ...up.imageNode.attrs } };
     if (opts.align) node.attrs.align = opts.align;
     if (opts.alt) node.attrs.alt = opts.alt;
@@ -803,14 +795,21 @@ export class DocmostClient {
   }
 
   /**
-   * Replace an existing image in a page with a new file, guaranteeing a fresh URL
-   * WITHOUT creating a new attachment. Overwrites the SAME attachment's bytes in
-   * place (uploadImage with the existing id keeps the id and only changes the
-   * content-hash ?v=...), so unreferenced attachments do not accumulate on the
-   * server, while the changed URL still busts browser caches.
-   * Finds every image node whose attrs.attachmentId === oldAttachmentId and
-   * refreshes its src/size. Operates on the live collab document so comments and
-   * concurrent edits are preserved. Throws if no matching image found.
+   * Replace an existing image in a page with a new file. Uploads the new file as
+   * a brand-new attachment, which yields a fresh clean URL that both renders
+   * correctly and busts browser caches (the URL changed). Finds every image node
+   * whose attrs.attachmentId === oldAttachmentId (recursively, incl. nodes nested
+   * in callouts/tables) and repoints its src/attachmentId/size, preserving
+   * comments, alignment and alt. Operates on the live collab document so comments
+   * and concurrent edits are preserved. Throws if no matching image is found.
+   *
+   * The OLD attachment is left in place as an unreferenced orphan: Docmost
+   * exposes NO HTTP API to delete a single content attachment (verified against
+   * the attachment controller/service and by probing the live API — deletion
+   * happens only by cascade when the page, space or user is removed). This is the
+   * same outcome as Docmost's own editor when an image is removed/replaced.
+   * In-place byte overwrite is deliberately NOT used because some Docmost
+   * versions corrupt the attachment (HTTP 500) when its bytes are overwritten.
    */
   async replaceImage(
     pageId: string,
@@ -818,8 +817,8 @@ export class DocmostClient {
     filePath: string,
     opts: { align?: "left" | "center" | "right"; alt?: string } = {},
   ) {
-    // Overwrite the existing attachment in place: same id, new versioned src.
-    const up = await this.uploadImage(pageId, filePath, oldAttachmentId);
+    // Upload the new file as a FRESH attachment (new id, new clean URL).
+    const up = await this.uploadImage(pageId, filePath);
 
     const collabToken = await getCollabToken(this.apiUrl, this.token!);
     let replaced = 0;

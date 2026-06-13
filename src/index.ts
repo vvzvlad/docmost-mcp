@@ -248,29 +248,20 @@ server.registerTool(
   "upload_image",
   {
     description:
-      "Upload a local image file to Docmost as a page attachment and return " +
-      "the attachment metadata plus a ready-to-insert ProseMirror image node. " +
-      "Use insert_image to upload AND place it into the page in one step; use " +
-      "this when you want to embed the node yourself via update_page_json.",
+      "Upload a local image file to Docmost as a new page attachment and return " +
+      "the attachment metadata plus a ready-to-insert ProseMirror image node " +
+      "(src is a clean /api/files/<id>/<file> URL). Use insert_image to upload " +
+      "AND place it into the page in one step; use this when you want to embed " +
+      "the node yourself via update_page_json.",
     inputSchema: {
       pageId: z
         .string()
         .describe("ID of the page that will own the attachment (required)"),
       filePath: z.string().describe("Absolute local path to the image file"),
-      attachmentId: z
-        .string()
-        .optional()
-        .describe(
-          "optional: overwrite an existing attachment's bytes by this id. WARNING: keeps the same URL, so already-rendered/cached views keep showing the OLD image - to replace a figure in a page use replace_image instead.",
-        ),
     },
   },
-  async ({ pageId, filePath, attachmentId }) => {
-    const result = await docmostClient.uploadImage(
-      pageId,
-      filePath,
-      attachmentId,
-    );
+  async ({ pageId, filePath }) => {
+    const result = await docmostClient.uploadImage(pageId, filePath);
     return jsonContent(result);
   },
 );
@@ -321,14 +312,14 @@ server.registerTool(
   "replace_image",
   {
     description:
-      "Replace an existing image on a page with a new local file in one step. " +
-      "Overwrites the SAME attachment's bytes in place (no new attachment is " +
-      "created, so unreferenced files do not accumulate) and refreshes the image " +
-      "URL with a content-hash query (?v=...), so browser caches reload the new " +
-      "image. Repoints every image node referencing attachmentId (recursively, " +
+      "Replace an existing image on a page: uploads the new file as a NEW " +
+      "attachment (fresh clean URL that renders and busts browser caches), then " +
+      "repoints every image node referencing the old attachmentId (recursively, " +
       "incl. callouts/tables) via the live document, preserving comments, " +
-      "alignment and alt. Prefer this over upload_image-with-attachmentId, which " +
-      "overwrites bytes but leaves the cached URL unchanged.",
+      "alignment and alt. The old attachment is left as an unreferenced orphan " +
+      "(Docmost has no API to delete a single attachment; it is removed only when " +
+      "the page/space is deleted). In-place byte overwrite is avoided because some " +
+      "Docmost versions corrupt the attachment (HTTP 500) on overwrite.",
     inputSchema: {
       pageId: z.string(),
       attachmentId: z
