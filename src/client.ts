@@ -5,7 +5,6 @@ import { basename, extname } from "path";
 import {
   filterWorkspace,
   filterSpace,
-  filterGroup,
   filterPage,
   filterComment,
   filterSearchResult,
@@ -23,6 +22,11 @@ import {
   buildCollabWsUrl,
 } from "./lib/collaboration.js";
 import { docmostExtensions } from "./lib/docmost-schema.js";
+import {
+  replaceNodeById,
+  deleteNodeById,
+  insertNodeRelative,
+} from "./lib/node-ops.js";
 import { withPageLock } from "./lib/page-lock.js";
 import { applyTextEdits, TextEdit, TextEditResult } from "./lib/json-edit.js";
 import { getCollabToken, performLogin } from "./lib/auth-utils.js";
@@ -389,11 +393,6 @@ export class DocmostClient {
   async getSpaces() {
     const spaces = await this.paginateAll("/spaces", {});
     return spaces.map((space) => filterSpace(space));
-  }
-
-  async getGroups() {
-    const groups = await this.paginateAll("/groups", {});
-    return groups.map((group) => filterGroup(group));
   }
 
   /**
@@ -917,6 +916,167 @@ export class DocmostClient {
     };
   }
 
+  /**
+   * Replace EVERY node whose attrs.id === nodeId (recursively, including nodes
+   * nested in callouts/tables) with the supplied node. Operates on the LIVE
+   * collab document so comments and concurrent edits are preserved.
+   *
+   * The replacement node's block id is preserved: if node.attrs is missing it
+   * is created, and if node.attrs.id is missing it is set to nodeId so the
+   * replacement keeps the same id it replaced. Throws if no node matches.
+   */
+  async patchNode(pageId: string, nodeId: string, node: any) {
+    await this.ensureAuthenticated();
+
+    if (!node || typeof node !== "object" || typeof node.type !== "string") {
+      throw new Error(
+        "patch_node: `node` must be an object with a string `type`",
+      );
+    }
+    // Preserve the block id WITHOUT mutating the caller's object: build a local
+    // copy whose attrs.id === nodeId (so the swapped-in node keeps the id of the
+    // node it replaces).
+    const target = {
+      ...node,
+      attrs: {
+        ...(node.attrs && typeof node.attrs === "object" ? node.attrs : {}),
+      },
+    };
+    if (target.attrs.id == null) {
+      target.attrs.id = nodeId;
+    }
+
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    // Track the replacement count in an outer var, reset per-transform, so a
+    // collab retry recomputes it cleanly (mirrors replaceImage's pattern).
+    let replaced = 0;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      replaced = 0;
+      const { doc: nd, replaced: r } = replaceNodeById(liveDoc, nodeId, target);
+      replaced = r;
+      if (replaced === 0) return null; // no match -> skip the write entirely
+      return nd;
+    });
+
+    if (replaced === 0) {
+      throw new Error(
+        `patch_node: no node with id "${nodeId}" found on page ${pageId}`,
+      );
+    }
+
+    return { success: true, replaced, nodeId };
+  }
+
+  /**
+   * Insert a node relative to an anchor (or append it at the top level).
+   * Operates on the LIVE collab document so comments and concurrent edits are
+   * preserved.
+   *
+   * opts.position:
+   *  - "append": push the node at the end of the top-level content.
+   *  - "before"/"after": insert the node as a sibling of the anchor, just
+   *    before/after it. Exactly one of anchorNodeId / anchorText must be given;
+   *    anchorNodeId locates a node anywhere by attrs.id, anchorText matches the
+   *    first top-level block whose plain text includes it.
+   *
+   * Throws if the anchor cannot be found.
+   */
+  async insertNode(
+    pageId: string,
+    node: any,
+    opts: {
+      position: "before" | "after" | "append";
+      anchorNodeId?: string;
+      anchorText?: string;
+    },
+  ) {
+    await this.ensureAuthenticated();
+
+    if (!node || typeof node !== "object" || typeof node.type !== "string") {
+      throw new Error(
+        "insert_node: `node` must be an object with a string `type`",
+      );
+    }
+    if (
+      !opts ||
+      (opts.position !== "before" &&
+        opts.position !== "after" &&
+        opts.position !== "append")
+    ) {
+      throw new Error(
+        'insert_node: `position` must be one of "before", "after", "append"',
+      );
+    }
+    if (opts.position === "before" || opts.position === "after") {
+      // before/after require EXACTLY ONE anchor (an id or a text fragment).
+      const hasId =
+        typeof opts.anchorNodeId === "string" && opts.anchorNodeId.length > 0;
+      const hasText =
+        typeof opts.anchorText === "string" && opts.anchorText.length > 0;
+      if (hasId === hasText) {
+        throw new Error(
+          `insert_node: position "${opts.position}" requires exactly one of anchorNodeId or anchorText`,
+        );
+      }
+    }
+
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    // Track insertion in an outer var, reset per-transform, so a collab retry
+    // recomputes it cleanly (mirrors replaceImage's pattern).
+    let inserted = false;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      inserted = false;
+      const { doc: nd, inserted: ins } = insertNodeRelative(liveDoc, node, opts);
+      inserted = ins;
+      if (!inserted) return null; // anchor not found -> skip the write entirely
+      return nd;
+    });
+
+    if (!inserted) {
+      const anchorDesc = opts.anchorNodeId
+        ? `anchorNodeId "${opts.anchorNodeId}"`
+        : `anchorText "${opts.anchorText}"`;
+      throw new Error(
+        `insert_node: anchor not found (${anchorDesc}) on page ${pageId}`,
+      );
+    }
+
+    return { success: true, inserted: true, position: opts.position };
+  }
+
+  /**
+   * Remove EVERY node whose attrs.id === nodeId (recursively, including nodes
+   * nested in callouts/tables) from its parent content array. Operates on the
+   * LIVE collab document so comments and concurrent edits are preserved.
+   * Throws if no node matches.
+   */
+  async deleteNode(pageId: string, nodeId: string) {
+    await this.ensureAuthenticated();
+
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    // Track the deletion count in an outer var, reset per-transform, so a
+    // collab retry recomputes it cleanly (mirrors replaceImage's pattern).
+    let deleted = 0;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      deleted = 0;
+      const { doc: nd, deleted: d } = deleteNodeById(liveDoc, nodeId);
+      deleted = d;
+      if (deleted === 0) return null; // no match -> skip the write entirely
+      return nd;
+    });
+
+    if (deleted === 0) {
+      throw new Error(
+        `delete_node: no node with id "${nodeId}" found on page ${pageId}`,
+      );
+    }
+
+    return { success: true, deleted, nodeId };
+  }
+
   /** Build the public share URL for a page. */
   private shareUrl(shareKey: string, slugId: string): string {
     return `${this.appUrl}/share/${shareKey}/p/${slugId}`;
@@ -1313,17 +1473,6 @@ export class DocmostClient {
       truncated,
       comments: results,
     };
-  }
-
-  async deletePages(pageIds: string[]) {
-    await this.ensureAuthenticated();
-    const promises = pageIds.map((id) =>
-      this.client
-        .post("/pages/delete", { pageId: id })
-        .then(() => ({ id, success: true }))
-        .catch((err: any) => ({ id, success: false, error: err.message })),
-    );
-    return Promise.all(promises);
   }
 
   // --- Image upload / embedding ---

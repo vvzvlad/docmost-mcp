@@ -145,7 +145,7 @@ test("concurrent 401s deduplicate into a single /auth/login call", async () => {
   await Promise.all([
     client.getWorkspace(),
     client.getSpaces(),
-    client.getGroups(),
+    client.search("anything"),
     client.listShares(),
   ]);
 

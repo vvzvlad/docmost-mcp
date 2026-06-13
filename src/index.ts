@@ -29,10 +29,18 @@ const docmostClient = new DocmostClient(API_URL, EMAIL, PASSWORD);
 
 // --- Modern McpServer Implementation ---
 
-const server = new McpServer({
-  name: "docmost-mcp",
-  version: VERSION,
-});
+// Editing guide surfaced to MCP clients in the initialize result so they can
+// pick the right tool by intent and avoid resending whole documents.
+const SERVER_INSTRUCTIONS =
+  "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document.";
+
+const server = new McpServer(
+  {
+    name: "docmost-mcp",
+    version: VERSION,
+  },
+  { instructions: SERVER_INSTRUCTIONS },
+);
 
 // Helper to format JSON responses
 const jsonContent = (data: any) => ({
@@ -60,18 +68,6 @@ server.registerTool(
   async () => {
     const spaces = await docmostClient.getSpaces();
     return jsonContent(spaces);
-  },
-);
-
-// Tool: list_groups
-server.registerTool(
-  "list_groups",
-  {
-    description: "List all available groups in Docmost",
-  },
-  async () => {
-    const groups = await docmostClient.getGroups();
-    return jsonContent(groups);
   },
 );
 
@@ -164,31 +160,6 @@ server.registerTool(
   },
 );
 
-// Tool: update_page
-server.registerTool(
-  "update_page",
-  {
-    description:
-      "Replace a page's content from Markdown (and/or set a new title). " +
-      "Re-imports the WHOLE document: block ids regenerate and only " +
-      "markdown-expressible structure survives (tables and :::type callout " +
-      "blocks are supported). For small wording fixes prefer edit_page_text; " +
-      "for precise structural edits use get_page_json + update_page_json.",
-    inputSchema: {
-      pageId: z.string().min(1).describe("ID of the page to update"),
-      content: z
-        .string()
-        .min(1)
-        .describe("New Markdown content (must be non-empty)"),
-      title: z.string().optional().describe("Optional new title"),
-    },
-  },
-  async ({ pageId, content, title }) => {
-    const result = await docmostClient.updatePage(pageId, content, title);
-    return jsonContent(result);
-  },
-);
-
 // Tool: update_page_json
 server.registerTool(
   "update_page_json",
@@ -257,29 +228,89 @@ server.registerTool(
   },
 );
 
-// Tool: upload_image
+// Tool: patch_node
 server.registerTool(
-  "upload_image",
+  "patch_node",
   {
     description:
-      "Upload a local image file to Docmost as a new page attachment and return " +
-      "the attachment metadata plus a ready-to-insert ProseMirror image node " +
-      "(src is a clean /api/files/<id>/<file> URL). Use insert_image to upload " +
-      "AND place it into the page in one step; use this when you want to embed " +
-      "the node yourself via update_page_json.",
+      "Replaces a single block identified by its attrs.id WITHOUT resending the " +
+      "whole document. Get the block id from get_page_json, then pass a " +
+      "ProseMirror node to put in its place. Cheaper and safer than " +
+      "update_page_json for one-block structural edits.",
     inputSchema: {
-      pageId: z
-        .string()
-        .min(1)
-        .describe("ID of the page that will own the attachment (required)"),
-      filePath: z
-        .string()
-        .min(1)
-        .describe("Absolute local path to the image file"),
+      pageId: z.string().min(1),
+      nodeId: z.string().min(1),
+      node: z
+        .any()
+        .describe("ProseMirror node JSON to put in place of the node with this id"),
     },
   },
-  async ({ pageId, filePath }) => {
-    const result = await docmostClient.uploadImage(pageId, filePath);
+  async ({ pageId, nodeId, node }) => {
+    let parsedNode;
+    if (typeof node === "string") {
+      try {
+        parsedNode = JSON.parse(node);
+      } catch {
+        throw new Error("node was a string but not valid JSON");
+      }
+    } else {
+      parsedNode = node;
+    }
+    const result = await docmostClient.patchNode(pageId, nodeId, parsedNode);
+    return jsonContent(result);
+  },
+);
+
+// Tool: insert_node
+server.registerTool(
+  "insert_node",
+  {
+    description:
+      "Insert a block before/after another block (by attrs.id or anchor text) " +
+      "or append at the end. Get anchor block ids from get_page_json. Avoids " +
+      "resending the whole document.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      node: z.any(),
+      position: z.enum(["before", "after", "append"]),
+      anchorNodeId: z.string().optional(),
+      anchorText: z.string().optional(),
+    },
+  },
+  async ({ pageId, node, position, anchorNodeId, anchorText }) => {
+    let parsedNode;
+    if (typeof node === "string") {
+      try {
+        parsedNode = JSON.parse(node);
+      } catch {
+        throw new Error("node was a string but not valid JSON");
+      }
+    } else {
+      parsedNode = node;
+    }
+    const result = await docmostClient.insertNode(pageId, parsedNode, {
+      position,
+      anchorNodeId,
+      anchorText,
+    });
+    return jsonContent(result);
+  },
+);
+
+// Tool: delete_node
+server.registerTool(
+  "delete_node",
+  {
+    description:
+      "Remove a single block by its attrs.id (from get_page_json) WITHOUT " +
+      "resending the whole document.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      nodeId: z.string().min(1),
+    },
+  },
+  async ({ pageId, nodeId }) => {
+    const result = await docmostClient.deleteNode(pageId, nodeId);
     return jsonContent(result);
   },
 );
@@ -489,21 +520,6 @@ server.registerTool(
   },
 );
 
-// Tool: delete_pages
-server.registerTool(
-  "delete_pages",
-  {
-    description: "Delete multiple pages at once. Useful for cleanup.",
-    inputSchema: {
-      pageIds: z.array(z.string().min(1)).min(1),
-    },
-  },
-  async ({ pageIds }) => {
-    const results = await docmostClient.deletePages(pageIds);
-    return jsonContent(results);
-  },
-);
-
 // --- Comment tools (ported from upstream PR #3 by Max Nikitin) ---
 
 // Tool: list_comments
@@ -519,21 +535,6 @@ server.registerTool(
   async ({ pageId }) => {
     const comments = await docmostClient.listComments(pageId);
     return jsonContent(comments);
-  },
-);
-
-// Tool: get_comment
-server.registerTool(
-  "get_comment",
-  {
-    description: "Get a single comment by ID with content as Markdown.",
-    inputSchema: {
-      commentId: z.string().min(1).describe("ID of the comment"),
-    },
-  },
-  async ({ commentId }) => {
-    const comment = await docmostClient.getComment(commentId);
-    return jsonContent(comment);
   },
 );
 

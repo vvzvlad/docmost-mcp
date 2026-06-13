@@ -272,6 +272,69 @@ async function main() {
       }
     }
 
+    // 6d. node ops: patch / insert / delete a block by id on a throwaway page.
+    // Three paragraphs are written with KNOWN ids via update_page_json so the
+    // ids can be targeted directly; each op is verified via getPageJson after
+    // the standard 16s persistence wait.
+    {
+      const np = await client.createPage("E2E node-ops " + Date.now(), "init", spaceId);
+      const nid = np.data.id;
+      try {
+        const mkPara = (id, text) => ({
+          type: "paragraph",
+          attrs: { id, indent: 0, textAlign: null },
+          content: [{ type: "text", text }],
+        });
+        // Seed three paragraphs with known ids.
+        await client.updatePageJson(nid, {
+          type: "doc",
+          content: [
+            mkPara("nodeops-a", "Alpha paragraph."),
+            mkPara("nodeops-b", "Bravo paragraph."),
+            mkPara("nodeops-c", "Charlie paragraph."),
+          ],
+        });
+        await new Promise((r) => setTimeout(r, 16000));
+
+        // Read back the ids the server actually assigned.
+        const seed = (await client.getPageJson(nid)).content;
+        const seedIds = seed.content.map((n) => n.attrs?.id);
+        check("node_ops: three seed paragraphs present", seed.content.length === 3, seedIds.join(","));
+        const [idA, idB, idC] = seedIds;
+
+        // patchNode: replace the middle paragraph; siblings' ids must be unchanged.
+        await client.patchNode(nid, idB, mkPara(idB, "Bravo PATCHED."));
+        await new Promise((r) => setTimeout(r, 16000));
+        const afterPatch = (await client.getPageJson(nid)).content;
+        const patchText = JSON.stringify(afterPatch);
+        check("node_ops: patchNode applied new text", patchText.includes("Bravo PATCHED.") && !patchText.includes("Bravo paragraph."));
+        const patchIds = afterPatch.content.map((n) => n.attrs?.id);
+        check("node_ops: patchNode kept sibling ids", patchIds[0] === idA && patchIds[2] === idC, patchIds.join(","));
+
+        // insertNode: place a new block after the first paragraph.
+        await client.insertNode(
+          nid,
+          mkPara("nodeops-ins", "Inserted paragraph."),
+          { position: "after", anchorNodeId: idA },
+        );
+        await new Promise((r) => setTimeout(r, 16000));
+        const afterIns = (await client.getPageJson(nid)).content;
+        const insIds = afterIns.content.map((n) => n.attrs?.id);
+        const insText = afterIns.content.map((n) => JSON.stringify(n.content)).join("|");
+        check("node_ops: insertNode added a block", afterIns.content.length === 4 && insText.includes("Inserted paragraph."));
+        check("node_ops: insertNode placed block right after anchor", insIds[0] === idA && insIds[1] !== idB && insIds[2] === idB, insIds.join(","));
+
+        // deleteNode: remove the last (Charlie) paragraph.
+        await client.deleteNode(nid, idC);
+        await new Promise((r) => setTimeout(r, 16000));
+        const afterDel = (await client.getPageJson(nid)).content;
+        const delText = JSON.stringify(afterDel);
+        check("node_ops: deleteNode removed the block", !delText.includes("Charlie paragraph.") && !afterDel.content.some((n) => n.attrs?.id === idC));
+      } finally {
+        try { await client.deletePage(nid); } catch {}
+      }
+    }
+
     // 7. shares: create (idempotent), public access, list, unshare
     const share = await client.sharePage(pageId);
     check("share_page: returns public URL", share.publicUrl?.startsWith(`${APP}/share/`), share.publicUrl);
