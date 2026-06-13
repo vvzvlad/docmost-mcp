@@ -2,6 +2,7 @@ import FormData from "form-data";
 import axios, { AxiosInstance } from "axios";
 import { readFileSync } from "fs";
 import { basename, extname } from "path";
+import { createHash } from "crypto";
 import {
   filterWorkspace,
   filterSpace,
@@ -15,8 +16,9 @@ import {
   updatePageContentRealtime,
   replacePageContent,
   markdownToProseMirror,
+  mutatePageContent,
 } from "./lib/collaboration.js";
-import { applyTextEdits, TextEdit } from "./lib/json-edit.js";
+import { applyTextEdits, TextEdit, TextEditResult } from "./lib/json-edit.js";
 import { getCollabToken, performLogin } from "./lib/auth-utils.js";
 
 export class DocmostClient {
@@ -313,15 +315,17 @@ export class DocmostClient {
   async editPageText(pageId: string, edits: TextEdit[]) {
     await this.ensureAuthenticated();
 
-    const data = await this.getPageRaw(pageId);
-    if (!data.content) {
-      throw new Error("Page has no content to edit.");
-    }
-
-    const { doc, results } = applyTextEdits(data.content, edits);
-
     const collabToken = await getCollabToken(this.apiUrl, this.token!);
-    await replacePageContent(pageId, doc, collabToken, this.apiUrl);
+
+    // Apply the edits against the LIVE synced document, not the debounced REST
+    // snapshot, so concurrent human edits/comments are preserved. applyTextEdits
+    // throws descriptive errors on zero/multiple matches — let them propagate.
+    let results: TextEditResult[] | undefined;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      const r = applyTextEdits(liveDoc, edits);
+      results = r.results;
+      return r.doc;
+    });
 
     return {
       success: true,
@@ -631,11 +635,17 @@ export class DocmostClient {
     att: { id: string; fileName: string; fileSize: number },
     align?: "left" | "center" | "right",
     alt?: string,
+    ver?: string,
   ): any {
+    // Append a content-version query param so a changed image always yields a
+    // changed URL and HTTP caches cannot serve stale bytes.
+    const src = ver
+      ? `/api/files/${att.id}/${att.fileName}?v=${ver}`
+      : `/api/files/${att.id}/${att.fileName}`;
     const node: any = {
       type: "image",
       attrs: {
-        src: `/api/files/${att.id}/${att.fileName}`,
+        src,
         attachmentId: att.id,
         size: att.fileSize,
         align: align || "center",
@@ -661,6 +671,10 @@ export class DocmostClient {
     }
 
     const mime = this.imageMimeFromPath(filePath);
+
+    // Content-version derived from the file bytes; used as a cache-busting
+    // query param so overwriting/replacing an image always changes its URL.
+    const ver = createHash("sha1").update(fileBuffer).digest("hex").slice(0, 8);
 
     // Field order matters: the server reads text fields from the multipart
     // stream only if they precede the file part. attachmentId is sent ONLY to
@@ -703,8 +717,8 @@ export class DocmostClient {
       attachmentId: att.id,
       fileName: att.fileName,
       fileSize: att.fileSize,
-      src: `/api/files/${att.id}/${att.fileName}`,
-      imageNode: this.buildImageNode(att),
+      src: `/api/files/${att.id}/${att.fileName}?v=${ver}`,
+      imageNode: this.buildImageNode(att, undefined, undefined, ver),
     };
   }
 
@@ -726,22 +740,13 @@ export class DocmostClient {
     } = {},
   ) {
     const up = await this.uploadImage(pageId, filePath);
-    const node = this.buildImageNode(
-      {
-        id: up.attachmentId,
-        fileName: up.fileName,
-        fileSize: up.fileSize,
-      },
-      opts.align,
-      opts.alt,
-    );
+    // Reuse the already-versioned node from uploadImage (its src carries the
+    // cache-busting ?v=...), then apply align/alt onto a shallow attrs copy.
+    const node: any = { ...up.imageNode, attrs: { ...up.imageNode.attrs } };
+    if (opts.align) node.attrs.align = opts.align;
+    if (opts.alt) node.attrs.alt = opts.alt;
 
-    const data = await this.getPageRaw(pageId);
-    const doc =
-      data.content && data.content.type === "doc"
-        ? data.content
-        : { type: "doc", content: [] };
-    if (!Array.isArray(doc.content)) doc.content = [];
+    const collabToken = await getCollabToken(this.apiUrl, this.token!);
 
     // Recursively collect the plain text of a top-level block.
     const blockText = (n: any): string => {
@@ -751,32 +756,42 @@ export class DocmostClient {
       return out;
     };
 
-    let placement: "replaced" | "after" | "appended";
-    if (opts.replaceText) {
-      const idx = doc.content.findIndex((b: any) =>
-        blockText(b).includes(opts.replaceText!),
-      );
-      if (idx === -1) {
-        throw new Error(`replaceText not found: "${opts.replaceText}"`);
-      }
-      doc.content.splice(idx, 1, node);
-      placement = "replaced";
-    } else if (opts.afterText) {
-      const idx = doc.content.findIndex((b: any) =>
-        blockText(b).includes(opts.afterText!),
-      );
-      if (idx === -1) {
-        throw new Error(`afterText not found: "${opts.afterText}"`);
-      }
-      doc.content.splice(idx + 1, 0, node);
-      placement = "after";
-    } else {
-      doc.content.push(node);
-      placement = "appended";
-    }
+    // Insert into the LIVE synced document, not the debounced REST snapshot, so
+    // concurrent edits/comments/images are preserved and parallel insert_image
+    // calls (serialized by the per-page lock) each see the previous insertion.
+    let placement: "replaced" | "after" | "appended" | undefined;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      const doc =
+        liveDoc && liveDoc.type === "doc"
+          ? liveDoc
+          : { type: "doc", content: [] };
+      if (!Array.isArray(doc.content)) doc.content = [];
 
-    const collabToken = await getCollabToken(this.apiUrl, this.token!);
-    await replacePageContent(pageId, doc, collabToken, this.apiUrl);
+      if (opts.replaceText) {
+        const idx = doc.content.findIndex((b: any) =>
+          blockText(b).includes(opts.replaceText!),
+        );
+        if (idx === -1) {
+          throw new Error(`replaceText not found: "${opts.replaceText}"`);
+        }
+        doc.content.splice(idx, 1, node);
+        placement = "replaced";
+      } else if (opts.afterText) {
+        const idx = doc.content.findIndex((b: any) =>
+          blockText(b).includes(opts.afterText!),
+        );
+        if (idx === -1) {
+          throw new Error(`afterText not found: "${opts.afterText}"`);
+        }
+        doc.content.splice(idx + 1, 0, node);
+        placement = "after";
+      } else {
+        doc.content.push(node);
+        placement = "appended";
+      }
+
+      return doc;
+    });
 
     return {
       success: true,
@@ -784,6 +799,83 @@ export class DocmostClient {
       attachmentId: up.attachmentId,
       src: up.src,
       placement,
+    };
+  }
+
+  /**
+   * Replace an existing image in a page with a new file, guaranteeing a fresh URL
+   * WITHOUT creating a new attachment. Overwrites the SAME attachment's bytes in
+   * place (uploadImage with the existing id keeps the id and only changes the
+   * content-hash ?v=...), so unreferenced attachments do not accumulate on the
+   * server, while the changed URL still busts browser caches.
+   * Finds every image node whose attrs.attachmentId === oldAttachmentId and
+   * refreshes its src/size. Operates on the live collab document so comments and
+   * concurrent edits are preserved. Throws if no matching image found.
+   */
+  async replaceImage(
+    pageId: string,
+    oldAttachmentId: string,
+    filePath: string,
+    opts: { align?: "left" | "center" | "right"; alt?: string } = {},
+  ) {
+    // Overwrite the existing attachment in place: same id, new versioned src.
+    const up = await this.uploadImage(pageId, filePath, oldAttachmentId);
+
+    const collabToken = await getCollabToken(this.apiUrl, this.token!);
+    let replaced = 0;
+
+    // Swap the source of one image node while preserving align/alt/title/geometry.
+    const repoint = (node: any) => {
+      node.attrs = {
+        ...node.attrs,
+        src: up.src,
+        attachmentId: up.attachmentId,
+        size: up.fileSize,
+      };
+      if (opts.align) node.attrs.align = opts.align;
+      if (opts.alt !== undefined) node.attrs.alt = opts.alt;
+      replaced++;
+    };
+
+    // Recursively repoint every image node (incl. ones nested in callouts/tables).
+    const walk = (nodes: any[]) => {
+      for (const node of nodes) {
+        if (!node) continue;
+        if (
+          node.type === "image" &&
+          node.attrs &&
+          node.attrs.attachmentId === oldAttachmentId
+        ) {
+          repoint(node);
+        }
+        if (Array.isArray(node.content)) walk(node.content);
+      }
+    };
+
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      // Reset per-transform so collab retries recompute cleanly (no double-count).
+      replaced = 0;
+      const doc =
+        liveDoc && liveDoc.type === "doc" ? liveDoc : { type: "doc", content: [] };
+      if (!Array.isArray(doc.content)) doc.content = [];
+      walk(doc.content);
+      if (replaced === 0) return null; // no match -> skip the write entirely
+      return doc;
+    });
+
+    if (replaced === 0) {
+      throw new Error(
+        `replace_image: no image with attachmentId "${oldAttachmentId}" found on page ${pageId}`,
+      );
+    }
+
+    return {
+      success: true,
+      pageId,
+      replaced,
+      oldAttachmentId,
+      newAttachmentId: up.attachmentId,
+      src: up.src,
     };
   }
 }

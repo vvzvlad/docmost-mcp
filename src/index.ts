@@ -260,7 +260,9 @@ server.registerTool(
       attachmentId: z
         .string()
         .optional()
-        .describe("optional: overwrite an existing attachment by this id"),
+        .describe(
+          "optional: overwrite an existing attachment's bytes by this id. WARNING: keeps the same URL, so already-rendered/cached views keep showing the OLD image - to replace a figure in a page use replace_image instead.",
+        ),
     },
   },
   async ({ pageId, filePath, attachmentId }) => {
@@ -309,6 +311,38 @@ server.registerTool(
       alt,
       replaceText,
       afterText,
+    });
+    return jsonContent(result);
+  },
+);
+
+// Tool: replace_image
+server.registerTool(
+  "replace_image",
+  {
+    description:
+      "Replace an existing image on a page with a new local file in one step. " +
+      "Overwrites the SAME attachment's bytes in place (no new attachment is " +
+      "created, so unreferenced files do not accumulate) and refreshes the image " +
+      "URL with a content-hash query (?v=...), so browser caches reload the new " +
+      "image. Repoints every image node referencing attachmentId (recursively, " +
+      "incl. callouts/tables) via the live document, preserving comments, " +
+      "alignment and alt. Prefer this over upload_image-with-attachmentId, which " +
+      "overwrites bytes but leaves the cached URL unchanged.",
+    inputSchema: {
+      pageId: z.string(),
+      attachmentId: z
+        .string()
+        .describe("attachmentId of the image currently in the page to replace"),
+      filePath: z.string().describe("Absolute local path to the new image file"),
+      align: z.enum(["left", "center", "right"]).optional(),
+      alt: z.string().optional(),
+    },
+  },
+  async ({ pageId, attachmentId, filePath, align, alt }) => {
+    const result = await docmostClient.replaceImage(pageId, attachmentId, filePath, {
+      align,
+      alt,
     });
     return jsonContent(result);
   },
