@@ -32,7 +32,9 @@ const docmostClient = new DocmostClient(API_URL, EMAIL, PASSWORD);
 // Editing guide surfaced to MCP clients in the initialize result so they can
 // pick the right tool by intent and avoid resending whole documents.
 const SERVER_INSTRUCTIONS =
-  "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Copy/replace a page's whole content from another page (server-side, no document through the model) -> copy_page_content. Rename a page (title only) -> rename_page. Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document.";
+  "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Copy/replace a page's whole content from another page (server-side, no document through the model) -> copy_page_content. Rename a page (title only) -> rename_page. Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document. " +
+  "Complex/scripted rewrite (multiple coordinated edits, footnotes, renumbering) -> docmost_transform: write a JS `(doc, ctx) => doc` transform, preview the diff with dryRun (default), then apply with dryRun:false; ctx.helpers includes commentsToFootnotes for turning inline comments into numbered footnotes. " +
+  "Review what changed -> diff_page_versions (compare a historyId to current, or two history versions). See a page's saved versions -> list_page_history. Undo a bad edit -> restore_page_version (writes a past version back as current; itself revertible).";
 
 const server = new McpServer(
   {
@@ -743,6 +745,141 @@ server.registerTool(
     // The tool exposes no spaceId filter, so pass undefined for the client's
     // optional spaceId parameter and forward limit into its correct slot.
     const result = await docmostClient.search(query, undefined, limit);
+    return jsonContent(result);
+  },
+);
+
+// Tool: docmost_transform
+server.registerTool(
+  "docmost_transform",
+  {
+    description:
+      "Edit a page by running an arbitrary JS transform `(doc, ctx) => doc` " +
+      "against its LIVE ProseMirror document, with a diff preview and page " +
+      "history as the safety net. By default dryRun=true: returns a diff " +
+      "preview WITHOUT writing. Set dryRun=false to apply (atomic, won't " +
+      "clobber concurrent edits). `doc` is the lossless ProseMirror document " +
+      "({type:'doc',content:[...]}); return a new doc of the same shape. " +
+      "`ctx` gives you: comments (the page's comments, each {id, content " +
+      "(markdown), selection, type}); log (array; console.log pushes to it); " +
+      "consume(id) (mark a comment id as consumed — those are deleted when " +
+      "deleteComments=true after a successful apply); and helpers: " +
+      "blockText(node) (plain text), walk(node, fn) (depth-first over all " +
+      "nodes incl. callouts/tables/lists), getList(doc, predicate) (find a " +
+      "node even without attrs.id), insertMarkerAfter(doc, anchor, marker, " +
+      "{beforeBlock}) (insert a plain unmarked text run after anchor, " +
+      "mark-safe), setCalloutRange(doc, n) (sync a [1]…[K] callout range to " +
+      "[1]…[n]), noteItem(inlineNodes) (wrap inline nodes in a listItem with a " +
+      "fresh id), mdToInlineNodes(markdown) (comment markdown -> inline nodes), " +
+      "and commentsToFootnotes(doc, comments, {notesHeading}) (turn inline " +
+      "comments into numbered footnotes). Footnote convention: markers are " +
+      "plain '[N]' text in the body; the notes are an orderedList under a " +
+      "heading whose text is 'Примечания переводчика'. The transform runs " +
+      "sandboxed (no require/process/fs/network, 5s timeout) and must return a " +
+      "{type:'doc'} node.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      transformJs: z
+        .string()
+        .min(1)
+        .describe(
+          "A JS function `(doc, ctx) => doc` (expression-arrow or " +
+            "parenthesized function). It receives a clone of the live doc and " +
+            "ctx (comments, log, consume(id), helpers: blockText/walk/getList/" +
+            "insertMarkerAfter/setCalloutRange/noteItem/mdToInlineNodes/" +
+            "commentsToFootnotes) and must return a {type:'doc'} node.",
+        ),
+      dryRun: z
+        .boolean()
+        .optional()
+        .default(true)
+        .describe("Preview only (no write) when true (default)."),
+      deleteComments: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe(
+          "After a successful apply, delete every comment id passed to " +
+            "ctx.consume(id).",
+        ),
+    },
+  },
+  async ({ pageId, transformJs, dryRun, deleteComments }) => {
+    const result = await docmostClient.transformPage(pageId, transformJs, {
+      dryRun,
+      deleteComments,
+    });
+    return jsonContent(result);
+  },
+);
+
+// Tool: diff_page_versions
+server.registerTool(
+  "diff_page_versions",
+  {
+    description:
+      "Diff two versions of a page and return a Docmost-equivalent change set " +
+      "(inserted/deleted text, integrity counts for images/links/tables/" +
+      "callouts/footnote markers, and a human-readable markdown summary). " +
+      "`from`/`to` each accept a historyId, or null/'current' for the page's " +
+      "current content (defaults: from=current, to=current — pass a historyId " +
+      "from list_page_history to compare against the live page).",
+    inputSchema: {
+      pageId: z.string().min(1),
+      from: z
+        .string()
+        .optional()
+        .describe("historyId, or 'current'/omit for current content"),
+      to: z
+        .string()
+        .optional()
+        .describe("historyId, or 'current'/omit for current content"),
+    },
+  },
+  async ({ pageId, from, to }) => {
+    const result = await docmostClient.diffPageVersions(pageId, from, to);
+    return jsonContent(result);
+  },
+);
+
+// Tool: list_page_history
+server.registerTool(
+  "list_page_history",
+  {
+    description:
+      "List a page's saved versions (Docmost auto-snapshots on every save), " +
+      "newest first, cursor-paginated. Returns { items, nextCursor }; each " +
+      "item's id is the historyId to pass to diff_page_versions or " +
+      "restore_page_version.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      cursor: z
+        .string()
+        .optional()
+        .describe("Pagination cursor from a previous nextCursor"),
+    },
+  },
+  async ({ pageId, cursor }) => {
+    const result = await docmostClient.listPageHistory(pageId, cursor);
+    return jsonContent(result);
+  },
+);
+
+// Tool: restore_page_version
+server.registerTool(
+  "restore_page_version",
+  {
+    description:
+      "Restore a page to a saved version: writes that version's content back " +
+      "as the page's current content (Docmost has no restore endpoint, so " +
+      "this creates a NEW history snapshot — the restore is itself revertible). " +
+      "Get the historyId from list_page_history.",
+    inputSchema: {
+      historyId: z.string().min(1),
+    },
+  },
+  async ({ historyId }) => {
+    const result = await docmostClient.restorePageVersion(historyId);
     return jsonContent(result);
   },
 );
