@@ -32,7 +32,7 @@ combine:
 
 ## Why this server (vs. the alternatives)
 
-There are several Docmost MCPs. Here is an honest, capability-by-capability comparison.
+There are several Docmost MCPs. Here is a capability-by-capability comparison.
 "Official" is Docmost's built-in MCP; the others are the community projects on GitHub.
 
 | Capability | **This server** | Official (built-in) | MrMartiniMo/docmost-mcp | cyborgx0x/mcp-docmost | aleksvin8888 / isak-landin |
@@ -58,7 +58,7 @@ There are several Docmost MCPs. Here is an honest, capability-by-capability comp
 ### What that means in practice
 
 - **No enterprise tax.** Docmost's official MCP is an enterprise feature: it needs an
-  active enterprise license and a workspace admin to enable it. This server is MIT and
+  active enterprise license. This server is MIT and
   talks to *any* self-hosted Docmost over the standard API + collaboration socket, with
   nothing but an account email and password.
 
@@ -92,8 +92,8 @@ There are several Docmost MCPs. Here is an honest, capability-by-capability comp
 
 - **Convenience over cookie-scraping.** Some community servers authenticate by making
   you copy a session cookie out of your browser's DevTools (it expires), or by reaching
-  **directly into the PostgreSQL database** (read-only, and bypasses every permission
-  check). This server logs in with credentials and **transparently re-authenticates on
+  **directly into the PostgreSQL database**. This server logs in with credentials and
+  **transparently re-authenticates on
   a 401/403** (with in-flight de-duplication), so long-running agents don't die when a
   token expires. It also respects Docmost's own access control, because it goes through
   the API and the collaboration server like a normal user.
