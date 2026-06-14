@@ -1,5 +1,7 @@
 # Docmost MCP Server
 
+**English** · [Русский](README.ru.md)
+
 A Model Context Protocol (MCP) server for [Docmost](https://docmost.com/) that lets
 AI agents **read, search, write, restructure, review, version, comment on, illustrate
 and publish** documentation — safely, against a live instance, without an enterprise
