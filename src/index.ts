@@ -32,7 +32,7 @@ const docmostClient = new DocmostClient(API_URL, EMAIL, PASSWORD);
 // Editing guide surfaced to MCP clients in the initialize result so they can
 // pick the right tool by intent and avoid resending whole documents.
 const SERVER_INSTRUCTIONS =
-  "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document.";
+  "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Copy/replace a page's whole content from another page (server-side, no document through the model) -> copy_page_content. Rename a page (title only) -> rename_page. Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document.";
 
 const server = new McpServer(
   {
@@ -169,18 +169,28 @@ server.registerTool(
       "(lossless write: preserves the block ids, callouts, tables and " +
       "attributes you pass in). Typical flow: get_page_json -> modify the " +
       "JSON -> update_page_json. Keep existing node ids intact so heading " +
-      "anchors and history stay stable.",
+      "anchors and history stay stable. `content` is OPTIONAL: omit it to " +
+      "update only the title (though prefer rename_page for a title-only " +
+      "change). Supplying neither content nor title is an error.",
     inputSchema: {
       pageId: z.string().min(1).describe("ID of the page to update"),
       content: z
         .any()
-        .describe('ProseMirror document: {"type":"doc","content":[...]}'),
+        .optional()
+        .describe(
+          'ProseMirror document: {"type":"doc","content":[...]}. Omit to rename only.',
+        ),
       title: z.string().optional().describe("Optional new title"),
     },
   },
   async ({ pageId, content, title }) => {
+    // Only parse/validate the document when it was actually supplied; when it
+    // is omitted, pass it straight through so the client performs a title-only
+    // (or no-op) update.
     let doc;
-    if (typeof content === "string") {
+    if (content === undefined || content === null) {
+      doc = undefined;
+    } else if (typeof content === "string") {
       try {
         doc = JSON.parse(content);
       } catch {
@@ -190,6 +200,50 @@ server.registerTool(
       doc = content;
     }
     const result = await docmostClient.updatePageJson(pageId, doc, title);
+    return jsonContent(result);
+  },
+);
+
+// Tool: copy_page_content
+server.registerTool(
+  "copy_page_content",
+  {
+    description:
+      "Replace targetPageId's content with a copy of sourcePageId's content, " +
+      "entirely server-side — the document is NOT sent through the model. The " +
+      "target keeps its own title and slug; only its body is replaced. Ideal " +
+      "for 'make page A's content equal to B' or 'replace A with B but keep A's URL'.",
+    inputSchema: {
+      sourcePageId: z.string().min(1).describe("Page to copy content FROM"),
+      targetPageId: z
+        .string()
+        .min(1)
+        .describe("Page whose content is REPLACED (title/slug kept)"),
+    },
+  },
+  async ({ sourcePageId, targetPageId }) => {
+    const result = await docmostClient.copyPageContent(
+      sourcePageId,
+      targetPageId,
+    );
+    return jsonContent(result);
+  },
+);
+
+// Tool: rename_page
+server.registerTool(
+  "rename_page",
+  {
+    description:
+      "Rename a page (change its title only) without touching or resending " +
+      "its content.",
+    inputSchema: {
+      pageId: z.string().min(1).describe("ID of the page to rename"),
+      title: z.string().min(1).describe("New title"),
+    },
+  },
+  async ({ pageId, title }) => {
+    const result = await docmostClient.renamePage(pageId, title);
     return jsonContent(result);
   },
 );

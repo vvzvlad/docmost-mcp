@@ -25,7 +25,9 @@ A Model Context Protocol (MCP) server for [Docmost](https://docmost.com/), enabl
 - **`patch_node`**: Replace a single block node, addressed by its `attrs.id` (from `get_page_json`).
 - **`insert_node`**: Insert a new block node relative to an existing node addressed by `attrs.id`.
 - **`delete_node`**: Delete a single block node addressed by its `attrs.id`.
-- **`update_page_json`**: Replace a page's entire content with new ProseMirror/TipTap JSON (bulk edits, or when nodes lack ids).
+- **`update_page_json`**: Replace a page's entire content with new ProseMirror/TipTap JSON (bulk edits, or when nodes lack ids). `content` is optional — omit it to update only the title.
+- **`copy_page_content`**: Replace a target page's content with a copy of another page's content, entirely server-side (the document never passes through the model). The target keeps its own title and slug.
+- **`rename_page`**: Change a page's title only, without touching or resending its content.
 - **`insert_image` / `replace_image`**: Insert a new image or replace an existing one.
 
 ### Comments
@@ -45,6 +47,8 @@ The same guidance is also delivered at runtime via the MCP server `instructions`
 - **Images**: `insert_image` / `replace_image`.
 - **A new page**: `create_page`.
 - **Bulk changes, or nodes without ids**: `update_page_json`.
+- **Copy/replace a whole page's content from another page** (server-side, no document through the model): `copy_page_content`.
+- **Rename a page** (title only): `rename_page`.
 - **Reads**: `get_page` (Markdown) / `get_page_json` (ProseMirror JSON with node ids).
 - **Comments**: `create_comment` (with optional inline anchoring) / `list_comments` / `update_comment` / `delete_comment` / `check_new_comments`.
 

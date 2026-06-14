@@ -335,6 +335,91 @@ async function main() {
       }
     }
 
+    // 6e. rename_page: title-only update must leave the content untouched.
+    {
+      const rp = await client.createPage("E2E rename before " + Date.now(), "Rename body marker RENAMEBODY.", spaceId);
+      const rid = rp.data.id;
+      try {
+        const beforeJson = (await client.getPageJson(rid)).content;
+        const beforeContent = JSON.stringify(beforeJson);
+        const newTitle = "E2E rename AFTER " + Date.now();
+        const rr = await client.renamePage(rid, newTitle);
+        check("rename_page: returns success+title", rr.success === true && rr.title === newTitle, JSON.stringify(rr));
+        await new Promise((r) => setTimeout(r, 16000));
+        const afterJson = await client.getPageJson(rid);
+        check("rename_page: title changed", afterJson.title === newTitle, afterJson.title);
+        check("rename_page: content unchanged", JSON.stringify(afterJson.content) === beforeContent && beforeContent.includes("RENAMEBODY"));
+        const afterMd = (await client.getPage(rid)).data;
+        check("rename_page: get_page reflects new title", afterMd.title === newTitle, afterMd.title);
+      } finally {
+        try { await client.deletePage(rid); } catch {}
+      }
+    }
+
+    // 6f. update_page_json title-only: omitting content updates the title and
+    // leaves the body intact; supplying neither content nor title throws.
+    {
+      const up = await client.createPage("E2E upj-title before " + Date.now(), "Title-only body marker UPJTITLEBODY.", spaceId);
+      const uid = up.data.id;
+      try {
+        const beforeContent = JSON.stringify((await client.getPageJson(uid)).content);
+        const newTitle = "E2E upj-title AFTER " + Date.now();
+        const ur = await client.updatePageJson(uid, undefined, newTitle);
+        check("update_page_json title-only: succeeds", ur.success === true, JSON.stringify(ur));
+        await new Promise((r) => setTimeout(r, 16000));
+        const afterJson = await client.getPageJson(uid);
+        check("update_page_json title-only: title updated", afterJson.title === newTitle, afterJson.title);
+        check("update_page_json title-only: content intact", JSON.stringify(afterJson.content) === beforeContent && beforeContent.includes("UPJTITLEBODY"));
+        let upjErr = "";
+        try { await client.updatePageJson(uid); } catch (e) { upjErr = e.message; }
+        check("update_page_json: neither content nor title throws", upjErr.includes("nothing to update"), upjErr);
+      } finally {
+        try { await client.deletePage(uid); } catch {}
+      }
+    }
+
+    // 6g. copy_page_content: B's body becomes a copy of A's body, server-side,
+    // while B's title/slugId stay put. Both pages are throwaways.
+    {
+      let aid = null;
+      let bid = null;
+      try {
+        const aPage = await client.createPage("E2E copy SOURCE " + Date.now(), "Source marker COPYSOURCE only here.\n\nSecond source paragraph.", spaceId);
+        aid = aPage.data.id;
+        const bPage = await client.createPage("E2E copy TARGET " + Date.now(), "Target marker COPYTARGET only here.", spaceId);
+        bid = bPage.data.id;
+
+        const aJson = await client.getPageJson(aid);
+        const bBefore = await client.getPageJson(bid);
+        const bTitleBefore = bBefore.title;
+        const bSlugBefore = bBefore.slugId;
+        const aNodeCount = aJson.content.content.length;
+
+        const cr = await client.copyPageContent(aid, bid);
+        check("copy_page_content: returns success + node count", cr.success === true && cr.copiedNodes === aNodeCount, JSON.stringify(cr));
+        await new Promise((r) => setTimeout(r, 16000));
+
+        const bAfter = await client.getPageJson(bid);
+        const bText = JSON.stringify(bAfter.content);
+        check("copy_page_content: B now has A's marker", bText.includes("COPYSOURCE"));
+        check("copy_page_content: B's old marker gone", !bText.includes("COPYTARGET"));
+        check("copy_page_content: B node count equals A's", bAfter.content.content.length === aNodeCount, `${bAfter.content.content.length} vs ${aNodeCount}`);
+        check("copy_page_content: B title unchanged", bAfter.title === bTitleBefore, bAfter.title);
+        check("copy_page_content: B slugId unchanged", bAfter.slugId === bSlugBefore, bAfter.slugId);
+
+        // Source must be left untouched by the copy.
+        const aAfter = JSON.stringify((await client.getPageJson(aid)).content);
+        check("copy_page_content: source page unchanged", aAfter === JSON.stringify(aJson.content) && aAfter.includes("COPYSOURCE"));
+
+        let copyErr = "";
+        try { await client.copyPageContent(aid, aid); } catch (e) { copyErr = e.message; }
+        check("copy_page_content: self-copy rejected", copyErr.includes("same page"), copyErr);
+      } finally {
+        try { if (bid) await client.deletePage(bid); } catch {}
+        try { if (aid) await client.deletePage(aid); } catch {}
+      }
+    }
+
     // 7. shares: create (idempotent), public access, list, unshare
     const share = await client.sharePage(pageId);
     check("share_page: returns public URL", share.publicUrl?.startsWith(`${APP}/share/`), share.publicUrl);
