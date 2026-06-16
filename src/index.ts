@@ -136,6 +136,46 @@ server.registerTool(
   },
 );
 
+// Tool: get_outline
+server.registerTool(
+  "get_outline",
+  {
+    description:
+      "Return a COMPACT outline of a page's top-level blocks ({index, type, " +
+      "id, level, firstText}; tables add rows/cols/header; lists add item " +
+      "count) WITHOUT the full document body. Use it to locate sections/tables " +
+      "and grab block ids cheaply before get_node / patch_node / insert_node.",
+    inputSchema: {
+      pageId: z.string().min(1),
+    },
+  },
+  async ({ pageId }) => {
+    const result = await docmostClient.getOutline(pageId);
+    return jsonContent(result);
+  },
+);
+
+// Tool: get_node
+server.registerTool(
+  "get_node",
+  {
+    description:
+      "Fetch a single node's full ProseMirror subtree (lossless) without " +
+      "pulling the whole document. `nodeId` is a block id from get_outline/" +
+      "get_page_json (works for headings/paragraphs/callouts/images), OR " +
+      "`#<index>` to fetch a top-level block by its outline index — use the " +
+      "`#<index>` form for tables/rows/cells, which carry no id.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      nodeId: z.string().min(1),
+    },
+  },
+  async ({ pageId, nodeId }) => {
+    const result = await docmostClient.getNode(pageId, nodeId);
+    return jsonContent(result);
+  },
+);
+
 // Tool: create_page
 server.registerTool(
   "create_page",
@@ -369,7 +409,13 @@ server.registerTool(
     description:
       "Insert a block before/after another block (by attrs.id or anchor text) " +
       "or append at the end. Get anchor block ids from get_page_json. Avoids " +
-      "resending the whole document.",
+      "resending the whole document. Can also insert table structure: to add a " +
+      "tableRow, pass a tableRow node with position before/after and anchor " +
+      "INSIDE the target table — anchorNodeId of any block/cell in it, or " +
+      "anchorText matching the table; to add a tableCell/tableHeader, use " +
+      "anchorNodeId of a block inside the target row (anchorText only resolves " +
+      "top-level blocks, so it cannot target a row). Note: append is top-level " +
+      "only and rejects structural table nodes.",
     inputSchema: {
       pageId: z.string().min(1),
       node: z.any(),

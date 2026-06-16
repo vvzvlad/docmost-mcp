@@ -7,6 +7,7 @@ import { generateJSON } from "@tiptap/html";
 import { JSDOM } from "jsdom";
 import { docmostExtensions } from "./docmost-schema.js";
 import { withPageLock } from "./page-lock.js";
+import { sanitizeForYjs, findUnstorableAttr } from "./node-ops.js";
 
 // Setup DOM environment for Tiptap HTML parsing in Node.js
 const dom = new JSDOM("<!DOCTYPE html><html><body></body></html>");
@@ -321,6 +322,35 @@ export function buildCollabWsUrl(baseUrl: string): string {
   return wsUrl;
 }
 
+/**
+ * Encode a ProseMirror doc to a Yjs document, sanitizing it first and turning
+ * the opaque yjs "Unexpected content type" failure into a descriptive error.
+ *
+ * `sanitizeForYjs` strips `undefined` node/mark attributes (the common cause of
+ * the failure); if `toYdoc` still throws, `findUnstorableAttr` is used to point
+ * at the offending attribute path.
+ */
+export function buildYDoc(doc: any): Y.Doc {
+  const safe = sanitizeForYjs(doc);
+  try {
+    return TiptapTransformer.toYdoc(safe, "default", docmostExtensions);
+  } catch (e) {
+    const bad = findUnstorableAttr(safe);
+    throw new Error(
+      `Failed to encode document to Yjs (toYdoc): ${e instanceof Error ? e.message : String(e)}.${bad ? ` Offending attribute: ${bad}.` : " A node/mark attribute likely holds a value Yjs cannot store (e.g. undefined)."}`,
+    );
+  }
+}
+
+/**
+ * Validate that a doc is Yjs-encodable by building (and discarding) a Y.Doc.
+ * Throws the same descriptive error as the apply path when it is not. Used by
+ * the dry-run preview so it fails identically to apply.
+ */
+export function assertYjsEncodable(doc: any): void {
+  buildYDoc(doc);
+}
+
 /** Time we wait for the initial handshake/sync before giving up. */
 const CONNECT_TIMEOUT_MS = 25000;
 /** Time we wait for the server to acknowledge our write before giving up. */
@@ -511,11 +541,7 @@ export async function mutatePageContent(
               return;
             }
 
-            const tempDoc = TiptapTransformer.toYdoc(
-              newDoc,
-              "default",
-              docmostExtensions,
-            );
+            const tempDoc = buildYDoc(newDoc);
             // Fetch the fragment immediately before the transact that mutates
             // it, rather than reusing a handle grabbed across the transform.
             const fragment = ydoc.getXmlFragment("default");

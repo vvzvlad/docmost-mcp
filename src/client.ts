@@ -20,6 +20,7 @@ import {
   markdownToProseMirror,
   mutatePageContent,
   buildCollabWsUrl,
+  assertYjsEncodable,
 } from "./lib/collaboration.js";
 import { docmostExtensions } from "./lib/docmost-schema.js";
 import {
@@ -30,6 +31,8 @@ import {
   replaceNodeById,
   deleteNodeById,
   insertNodeRelative,
+  buildOutline,
+  getNodeByRef,
 } from "./lib/node-ops.js";
 import { withPageLock } from "./lib/page-lock.js";
 import { applyTextEdits, TextEdit, TextEditResult } from "./lib/json-edit.js";
@@ -567,6 +570,49 @@ export class DocmostClient {
       spaceId: data.spaceId,
       updatedAt: data.updatedAt,
       content: data.content || { type: "doc", content: [] },
+    };
+  }
+
+  /**
+   * Compact outline of a page's top-level blocks (no full document body).
+   * Cheap way to locate sections/tables and grab block ids before drilling in
+   * with get_node / patch_node / insert_node.
+   */
+  async getOutline(pageId: string) {
+    await this.ensureAuthenticated();
+    const data = await this.getPageRaw(pageId);
+    return {
+      pageId,
+      slugId: data.slugId,
+      title: data.title,
+      outline: buildOutline(data.content ?? { type: "doc", content: [] }),
+    };
+  }
+
+  /**
+   * Fetch a single node's full ProseMirror subtree (lossless) by reference:
+   * a block id (headings/paragraphs/callouts/images), or `#<index>` to select
+   * a top-level block by its outline index (the only way to reach tables/rows/
+   * cells, which carry no id).
+   */
+  async getNode(pageId: string, nodeId: string) {
+    await this.ensureAuthenticated();
+    const data = await this.getPageRaw(pageId);
+    const hit = getNodeByRef(
+      data.content ?? { type: "doc", content: [] },
+      nodeId,
+    );
+    if (!hit) {
+      throw new Error(
+        `get_node: no node found for "${nodeId}" on page ${pageId} (use a block id from get_outline, or "#<index>" for a top-level block such as a table)`,
+      );
+    }
+    return {
+      pageId,
+      ref: nodeId,
+      path: hit.path,
+      type: hit.type,
+      node: hit.node,
     };
   }
 
@@ -2341,6 +2387,10 @@ export class DocmostClient {
       const raw = await this.getPageRaw(pageId);
       const current = raw.content || { type: "doc", content: [] };
       runTransform(current);
+      // Exercise the same Yjs encoder the apply path uses, so the preview
+      // fails with the SAME descriptive error when the doc is not encodable
+      // instead of returning a misleadingly-green diff.
+      assertYjsEncodable(newDoc);
       return {
         pushed: false,
         diff: diffDocs(oldDoc, newDoc),
