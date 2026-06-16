@@ -154,6 +154,19 @@ export function convertProseMirrorToMarkdown(content: any): string {
                   textContent = `<span style="color: ${escapeAttr(mark.attrs.color)}">${textContent}</span>`;
                 }
                 break;
+              case "comment": {
+                // Emit the inline comment anchor so highlights round-trip. The
+                // schema's Comment mark parses span[data-comment-id] (attrs
+                // commentId/resolved).
+                const cid = mark.attrs?.commentId;
+                if (cid) {
+                  const resolvedAttr = mark.attrs?.resolved
+                    ? ` data-resolved="true"`
+                    : "";
+                  textContent = `<span data-comment-id="${escapeAttr(cid)}"${resolvedAttr}>${textContent}</span>`;
+                }
+                break;
+              }
             }
           }
         }
@@ -441,10 +454,35 @@ export function convertProseMirrorToMarkdown(content: any): string {
       }
 
       case "drawio":
-        return `📊 [Draw.io Diagram]`;
-
-      case "excalidraw":
-        return `✏️ [Excalidraw Drawing]`;
+      case "excalidraw": {
+        // Emit the schema-matching div[data-type=...] carrying the diagram's
+        // attrs as data-* (the schema's diagramAttributes reads src/title/alt/
+        // width/height/size/aspectRatio/align/attachmentId from data-*), so the
+        // diagram round-trips instead of degrading to a lossy placeholder.
+        const attrs = node.attrs || {};
+        const parts: string[] = [
+          `data-type="${type}"`,
+          `data-src="${escapeAttr(attrs.src ?? "")}"`,
+        ];
+        if (attrs.title != null)
+          parts.push(`data-title="${escapeAttr(attrs.title)}"`);
+        if (attrs.alt != null) parts.push(`data-alt="${escapeAttr(attrs.alt)}"`);
+        if (attrs.width != null)
+          parts.push(`data-width="${escapeAttr(attrs.width)}"`);
+        if (attrs.height != null)
+          parts.push(`data-height="${escapeAttr(attrs.height)}"`);
+        if (attrs.size != null)
+          parts.push(`data-size="${escapeAttr(attrs.size)}"`);
+        if (attrs.aspectRatio != null)
+          parts.push(`data-aspect-ratio="${escapeAttr(attrs.aspectRatio)}"`);
+        if (attrs.align)
+          parts.push(`data-align="${escapeAttr(attrs.align)}"`);
+        if (attrs.attachmentId)
+          parts.push(
+            `data-attachment-id="${escapeAttr(attrs.attachmentId)}"`,
+          );
+        return `<div ${parts.join(" ")}></div>`;
+      }
 
       case "embed": {
         // Emit the schema-matching div[data-type="embed"]; the schema reads
@@ -591,6 +629,14 @@ export function convertProseMirrorToMarkdown(content: any): string {
               if (mark.attrs?.color)
                 t = `<span style="color: ${escapeAttr(mark.attrs.color)}">${t}</span>`;
               break;
+            case "comment":
+              // Inline comment anchor inside a raw-HTML container (columns /
+              // spanned table cells), so commented text there also round-trips.
+              if (mark.attrs?.commentId) {
+                const r = mark.attrs?.resolved ? ` data-resolved="true"` : "";
+                t = `<span data-comment-id="${escapeAttr(mark.attrs.commentId)}"${r}>${t}</span>`;
+              }
+              break;
           }
         }
         return t;
@@ -727,6 +773,8 @@ export function convertProseMirrorToMarkdown(content: any): string {
       case "youtube":
       case "embed":
       case "attachment":
+      case "drawio":
+      case "excalidraw":
         return processNode(block);
       default:
         // Any still-unhandled block type: NEVER fall back to markdown inside a

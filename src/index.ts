@@ -34,7 +34,8 @@ const docmostClient = new DocmostClient(API_URL, EMAIL, PASSWORD);
 const SERVER_INSTRUCTIONS =
   "Docmost editing guide — choose the tool by intent: fix wording/typos/numbers (text inside blocks) -> edit_page_text (no node id needed). Change ONE block (paragraph/heading/callout/table cell/etc.) structurally -> patch_node (address by attrs.id from get_page_json). Add a block -> insert_node (before/after a block by attrs.id or by anchor text, or append). Remove a block -> delete_node (by attrs.id). Images -> insert_image (place a local image file) / replace_image (swap an existing image file). New page -> create_page (Markdown). Bulk/structural rewrite or nodes without an id -> update_page_json (full ProseMirror replace; prefer the granular tools above to avoid resending the whole ~100KB+ document). Copy/replace a page's whole content from another page (server-side, no document through the model) -> copy_page_content. Rename a page (title only) -> rename_page. Read -> get_page (Markdown, lossy) or get_page_json (lossless ProseMirror with block ids). Comments -> create_comment (an inline comment anchors to its selection text), list_comments, update_comment, delete_comment, check_new_comments. Tip: read block ids via get_page_json, then use patch_node/insert_node/delete_node so you never resend the full document. " +
   "Complex/scripted rewrite (multiple coordinated edits, footnotes, renumbering) -> docmost_transform: write a JS `(doc, ctx) => doc` transform, preview the diff with dryRun (default), then apply with dryRun:false; ctx.helpers includes commentsToFootnotes for turning inline comments into numbered footnotes. " +
-  "Review what changed -> diff_page_versions (compare a historyId to current, or two history versions). See a page's saved versions -> list_page_history. Undo a bad edit -> restore_page_version (writes a past version back as current; itself revertible).";
+  "Review what changed -> diff_page_versions (compare a historyId to current, or two history versions). See a page's saved versions -> list_page_history. Undo a bad edit -> restore_page_version (writes a past version back as current; itself revertible). " +
+  "Lossless markdown round-trip (download, edit, re-upload, incl. comment anchors) -> export_page_markdown / import_page_markdown.";
 
 const server = new McpServer(
   {
@@ -203,6 +204,50 @@ server.registerTool(
     }
     const result = await docmostClient.updatePageJson(pageId, doc, title);
     return jsonContent(result);
+  },
+);
+
+// Tool: export_page_markdown
+server.registerTool(
+  "export_page_markdown",
+  {
+    description:
+      "Export a page to a single self-contained, lossless Docmost-flavoured " +
+      "Markdown file (custom extensions): YAML-free meta header, body with " +
+      "inline comment anchors and diagrams, and a trailing comments-thread " +
+      "block. Designed for a download -> edit body -> import_page_markdown " +
+      "round-trip that preserves everything, including comment highlights. " +
+      "Comment THREADS are preserved in the file but are not re-pushed to the " +
+      "server on import.",
+    inputSchema: {
+      pageId: z.string().min(1),
+    },
+  },
+  async ({ pageId }) => {
+    const md = await docmostClient.exportPageMarkdown(pageId);
+    return { content: [{ type: "text" as const, text: md }] };
+  },
+);
+
+// Tool: import_page_markdown
+server.registerTool(
+  "import_page_markdown",
+  {
+    description:
+      "Replace a page's content from a self-contained Docmost-flavoured " +
+      "Markdown file produced by export_page_markdown. Restores comment " +
+      "highlight anchors and diagrams from their inline HTML. NOTE: comment " +
+      "thread records are NOT created/updated/deleted on the server by this " +
+      "tool — only the page body + inline comment marks are written; manage " +
+      "comment threads via the comment tools/UI.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      markdown: z.string().min(1),
+    },
+  },
+  async ({ pageId, markdown }) => {
+    const res = await docmostClient.importPageMarkdown(pageId, markdown);
+    return jsonContent(res);
   },
 );
 
