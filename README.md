@@ -16,7 +16,7 @@ license.
 > that interface. Other Docmost MCPs are human-shaped — they expose "open the page" and
 > "replace the page"; this one exposes the editing primitives a model is good at.
 
-It exposes **30 tools** built around three ideas that the other Docmost MCPs do not
+It exposes **38 tools** built around three ideas that the other Docmost MCPs do not
 combine:
 
 1. **Surgical, token-cheap edits.** Address a single block by id and patch it, or run
@@ -40,11 +40,15 @@ There are several Docmost MCPs. Here is a capability-by-capability comparison.
 | **Enterprise license required** | **No** | **Yes** | No | No | No |
 | Authentication | email + password, **auto re-auth** | API key | email + password | cookie `authToken` (copy from DevTools) | Docmost API / **direct PostgreSQL** |
 | Read page as Markdown | ✅ | ✅ | ✅ | ✅ | ✅ (read-only) |
+| **Lossless Markdown round-trip** (export / import, keeps comment anchors) | ✅ | — | — | — | — |
 | Read **lossless ProseMirror JSON** (with block ids) | ✅ | — | — | — | — |
+| **Compact page outline** (cheap block-id lookup) | ✅ | — | — | — | — |
+| **Fetch a single block** (by id or index) | ✅ | — | — | — | — |
 | Create / move / delete pages | ✅ | ✅ | ✅ | ✅ | — |
 | **Per-block edits** (patch/insert/delete by id) | ✅ | — | — | — | — |
 | **Surgical find/replace** (structure-preserving) | ✅ | — | — | — | — |
 | **Scripted JS transform** (sandboxed, dry-run diff) | ✅ | — | — | — | — |
+| **Structured table editing** (row / cell CRUD) | ✅ | — | — | — | — |
 | Page **version history** | ✅ | — | — | ✅ | — |
 | **Diff two versions** | ✅ | — | — | — | — |
 | **Restore a version** (revertible) | ✅ | — | — | — | — |
@@ -102,7 +106,7 @@ There are several Docmost MCPs. Here is a capability-by-capability comparison.
 
 ## Tools
 
-All 30 tools, grouped by what you'd reach for them.
+All 38 tools, grouped by what you'd reach for them.
 
 ### Exploration & retrieval
 
@@ -116,6 +120,15 @@ All 30 tools, grouped by what you'd reach for them.
 - **`get_page_json`** — A page's **lossless ProseMirror/TipTap JSON**, including every
   block's `attrs.id` and the `slugId` used in URLs. This is what the per-block editing
   tools consume.
+- **`get_outline`** — A compact outline of a page's top-level blocks (`{index, type, id,
+  level, firstText}`; tables add row/column counts and their header-cell texts, lists add
+  item counts) **without** the document body. The cheap way to locate a section or table
+  and grab its block id before
+  `get_node` / `patch_node` / `insert_node`.
+- **`get_node`** — Fetch a single block's full ProseMirror subtree (lossless) without
+  pulling the whole page. Address it by a block id (from `get_outline` / `get_page_json`),
+  or by `#<index>` for a top-level block — use the `#<index>` form for tables/rows/cells,
+  which carry no id.
 
 ### Page lifecycle
 
@@ -152,6 +165,32 @@ All 30 tools, grouped by what you'd reach for them.
   `insertMarkerAfter`, `setCalloutRange`, `commentsToFootnotes`, …) for multi-step,
   coordinated rewrites such as renumbering, or turning inline comments into numbered
   footnotes.
+
+### Tables
+
+- **`table_get`** — Read a table as a matrix: `{rows, cols, cells (text[][]), cellIds}`
+  (a paragraph id per cell, or `null`). Address the table by `#<index>` (from
+  `get_outline`) or any block id inside it. Use `cellIds` with `patch_node` for
+  rich-formatted cell edits.
+- **`table_insert_row`** — Insert a row of plain-text cells, padded to the table's column
+  count (passing more cells than columns is an error). `index` is the 0-based insert
+  position (0 inserts before the header); omit it to append at the end.
+- **`table_delete_row`** — Delete the row at a 0-based `index`. Refuses to delete a table's
+  only row; deleting row 0 promotes the next row to header.
+- **`table_update_cell`** — Set the plain-text content of cell `[row, col]` (0-based). For
+  rich formatting, `patch_node` the cell's paragraph id from `table_get`.
+
+### Markdown round-trip
+
+- **`export_page_markdown`** — Export a page to a single self-contained, **lossless
+  Docmost-flavoured Markdown** file: a meta header, the body with inline comment anchors
+  and diagrams, and a trailing comments-thread block. Built for a download → edit body →
+  `import_page_markdown` round-trip that preserves everything, including comment highlights.
+- **`import_page_markdown`** — Replace a page's content from a Docmost-flavoured Markdown
+  file produced by `export_page_markdown`, restoring comment-highlight anchors and diagrams
+  from their inline HTML. (Comment *threads* in the file are not re-created on the server —
+  only the page body and inline comment marks are written; manage threads via the comment
+  tools/UI.)
 
 ### Images
 
@@ -215,6 +254,12 @@ so capable clients steer the model automatically.
 - **Review changes**: `list_page_history` → `diff_page_versions` → `restore_page_version`.
 - **Comments**: `create_comment` (with optional inline anchoring) / `list_comments` /
   `update_comment` / `delete_comment` / `check_new_comments`.
+- **Navigate a page cheaply** (find a section/table, grab a block id): `get_outline` →
+  `get_node`.
+- **Tables** (add/remove a row, set a cell): `table_get` / `table_insert_row` /
+  `table_delete_row` / `table_update_cell`.
+- **Round-trip a page as Markdown** (download, edit, re-upload losslessly with comments):
+  `export_page_markdown` / `import_page_markdown`.
 
 ---
 
@@ -237,6 +282,10 @@ so capable clients steer the model automatically.
 - **Full Docmost schema.** Markdown↔ProseMirror conversion supports callouts (including
   nested), task lists (bullet *and* numbered checklists), tables, math blocks, embeds,
   highlights, sub/superscript and more, with defensive caps against pathological input.
+- **Structured tables & lossless Markdown round-trip.** Tables can be edited as a matrix
+  (read, insert/delete rows, set cells by `[row,col]`) without resending the document, and
+  a page can be exported to and re-imported from a self-contained Docmost-flavoured
+  Markdown file that preserves inline comment anchors and diagrams.
 - **Token-optimized responses.** API responses are filtered down to the fields agents
   actually need, and large collections (spaces, pages, comments, history) are paginated.
 - **Hardened runtime.** Global handlers keep a stray socket error from tearing down the
