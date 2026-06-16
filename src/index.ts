@@ -176,6 +176,105 @@ server.registerTool(
   },
 );
 
+// Tool: table_get
+server.registerTool(
+  "table_get",
+  {
+    description:
+      "Read a table as a matrix. Returns {rows, cols, cells (text[][]), " +
+      "cellIds (paragraph id per cell, or null)}. `table` = `#<index>` from " +
+      "get_outline, or any block id inside the table. Use cellIds with " +
+      "patch_node for rich-formatted cell edits. `cols` is the FIRST row's " +
+      "width; ragged tables may vary per row, so use the per-row length of " +
+      "`cells` for each row.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      table: z.string().min(1),
+    },
+  },
+  async ({ pageId, table }) => {
+    const result = await docmostClient.getTable(pageId, table);
+    return jsonContent(result);
+  },
+);
+
+// Tool: table_insert_row
+server.registerTool(
+  "table_insert_row",
+  {
+    description:
+      "Insert a row of plain-text cells into a table. `table` = `#<index>` or " +
+      "a block id inside it. `cells` = text per column (padded to the table's " +
+      "column count; error if more cells than columns). `index` = 0-based " +
+      "insert position (0 inserts before the header); omit to append at the end.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      table: z.string().min(1),
+      cells: z.array(z.string()),
+      index: z.number().int().optional(),
+    },
+  },
+  async ({ pageId, table, cells, index }) => {
+    const result = await docmostClient.tableInsertRow(
+      pageId,
+      table,
+      cells,
+      index,
+    );
+    return jsonContent(result);
+  },
+);
+
+// Tool: table_delete_row
+server.registerTool(
+  "table_delete_row",
+  {
+    description:
+      "Delete the row at 0-based `index` from a table (`table` = `#<index>` or " +
+      "a block id inside it). Refuses to delete the table's only row. An " +
+      "out-of-range `index` throws. Deleting `index` 0 removes the header row, " +
+      "and the next row becomes the new header.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      table: z.string().min(1),
+      index: z.number().int(),
+    },
+  },
+  async ({ pageId, table, index }) => {
+    const result = await docmostClient.tableDeleteRow(pageId, table, index);
+    return jsonContent(result);
+  },
+);
+
+// Tool: table_update_cell
+server.registerTool(
+  "table_update_cell",
+  {
+    description:
+      "Set the plain-text content of cell [row,col] (0-based) in a table " +
+      "(`table` = `#<index>` or a block id inside it). Replaces the cell's " +
+      "content with a single text paragraph; for rich formatting use patch_node " +
+      "on the cell's paragraph id from table_get.",
+    inputSchema: {
+      pageId: z.string().min(1),
+      table: z.string().min(1),
+      row: z.number().int(),
+      col: z.number().int(),
+      text: z.string(),
+    },
+  },
+  async ({ pageId, table, row, col, text }) => {
+    const result = await docmostClient.tableUpdateCell(
+      pageId,
+      table,
+      row,
+      col,
+      text,
+    );
+    return jsonContent(result);
+  },
+);
+
 // Tool: create_page
 server.registerTool(
   "create_page",

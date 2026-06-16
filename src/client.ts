@@ -33,6 +33,10 @@ import {
   insertNodeRelative,
   buildOutline,
   getNodeByRef,
+  readTable,
+  insertTableRow,
+  deleteTableRow,
+  updateTableCell,
 } from "./lib/node-ops.js";
 import { withPageLock } from "./lib/page-lock.js";
 import { applyTextEdits, TextEdit, TextEditResult } from "./lib/json-edit.js";
@@ -614,6 +618,139 @@ export class DocmostClient {
       type: hit.type,
       node: hit.node,
     };
+  }
+
+  /**
+   * Read a table as a matrix. `tableRef` is `#<index>` (from get_outline) or a
+   * block id of any node inside the table. Returns the cell texts plus a
+   * parallel cellIds matrix (each cell's first paragraph id, or null) so a
+   * caller can patch_node a cell for rich-formatted edits. Throws when no table
+   * resolves for the reference.
+   */
+  async getTable(pageId: string, tableRef: string) {
+    await this.ensureAuthenticated();
+    const data = await this.getPageRaw(pageId);
+    const t = readTable(data.content ?? { type: "doc", content: [] }, tableRef);
+    if (!t) {
+      throw new Error(
+        `table_get: no table found for "${tableRef}" on page ${pageId} (use "#<index>" from get_outline, or a block id inside the table)`,
+      );
+    }
+    return {
+      pageId,
+      table: tableRef,
+      rows: t.rows,
+      cols: t.cols,
+      path: t.path,
+      cells: t.cells,
+      cellIds: t.cellIds,
+    };
+  }
+
+  /**
+   * Insert a row of plain-text cells into a table on the LIVE collab document.
+   * `tableRef` is `#<index>` or a block id inside the target table. `cells` is
+   * padded to the table's column count (more cells than columns throws); `index`
+   * is a 0-based insert position (omit/out-of-range to append). Throws when no
+   * table resolves for the reference.
+   */
+  async tableInsertRow(
+    pageId: string,
+    tableRef: string,
+    cells: string[],
+    index?: number,
+  ) {
+    await this.ensureAuthenticated();
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    // Track insertion in an outer var, reset per-transform, so a collab retry
+    // recomputes it cleanly (mirrors insertNode's pattern).
+    let inserted = false;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      inserted = false;
+      const { doc: nd, inserted: ins } = insertTableRow(
+        liveDoc,
+        tableRef,
+        cells,
+        index,
+      );
+      inserted = ins;
+      if (!inserted) return null; // table not found -> skip the write entirely
+      return nd;
+    });
+
+    if (!inserted) {
+      throw new Error(
+        `table_insert_row: no table found for "${tableRef}" on page ${pageId} (use "#<index>" from get_outline, or a block id inside the table)`,
+      );
+    }
+    return { success: true, table: tableRef, inserted: true };
+  }
+
+  /**
+   * Delete the row at 0-based `index` from a table on the LIVE collab document.
+   * `tableRef` is `#<index>` or a block id inside the target table. The helper's
+   * out-of-range and last-row errors propagate; a missing table throws here.
+   */
+  async tableDeleteRow(pageId: string, tableRef: string, index: number) {
+    await this.ensureAuthenticated();
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    let deleted = false;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      deleted = false;
+      const { doc: nd, deleted: del } = deleteTableRow(liveDoc, tableRef, index);
+      deleted = del;
+      if (!deleted) return null; // table not found -> skip the write entirely
+      return nd;
+    });
+
+    if (!deleted) {
+      throw new Error(
+        `table_delete_row: no table found for "${tableRef}" on page ${pageId} (use "#<index>" from get_outline, or a block id inside the table)`,
+      );
+    }
+    return { success: true, table: tableRef, deleted: true };
+  }
+
+  /**
+   * Set the plain-text content of cell `[row, col]` (0-based) in a table on the
+   * LIVE collab document, replacing the cell's content with a single text
+   * paragraph (the cell's first-paragraph id is preserved). `tableRef` is
+   * `#<index>` or a block id inside the target table. The helper's out-of-range
+   * error propagates; a missing table throws here.
+   */
+  async tableUpdateCell(
+    pageId: string,
+    tableRef: string,
+    row: number,
+    col: number,
+    text: string,
+  ) {
+    await this.ensureAuthenticated();
+    const collabToken = await this.getCollabTokenWithReauth();
+
+    let updated = false;
+    await mutatePageContent(pageId, collabToken, this.apiUrl, (liveDoc) => {
+      updated = false;
+      const { doc: nd, updated: upd } = updateTableCell(
+        liveDoc,
+        tableRef,
+        row,
+        col,
+        text,
+      );
+      updated = upd;
+      if (!updated) return null; // table not found -> skip the write entirely
+      return nd;
+    });
+
+    if (!updated) {
+      throw new Error(
+        `table_update_cell: no table found for "${tableRef}" on page ${pageId} (use "#<index>" from get_outline, or a block id inside the table)`,
+      );
+    }
+    return { success: true, table: tableRef, row, col };
   }
 
   /**
